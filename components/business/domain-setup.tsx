@@ -64,6 +64,12 @@ export function DomainSetup({ d, onChange, onRemoved }: { d: DomainView; onChang
   const fileInput = useRef<HTMLInputElement>(null);
   const live = d.status !== "pending";
   const [showRecords, setShowRecords] = useState(!live);
+  // The team list is shared by the "You're live" checklist and the Team section.
+  const [team, setTeam] = useState<TeamList | null>(null);
+  const [teamError, setTeamError] = useState("");
+  const [adding, setAdding] = useState(false);
+  const teamSection = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (live) mailApi.people(d.domain).then(setTeam, e => setTeamError(errorMessage(e))); }, [live, d.domain]);
   const act = async (what: string, fn: () => Promise<void>) => {
     if (busy) return;
     setBusy(what); setError(""); setNote("");
@@ -108,7 +114,9 @@ export function DomainSetup({ d, onChange, onRemoved }: { d: DomainView; onChang
           <p>Add the records below where you manage DNS for <b>{d.domain}</b> (your registrar or DNS host). We check every 15 minutes and email your backup address as soon as it’s verified, or choose <b>Verify now</b>.</p>
           {d.expiresAt && <p className="t-body-sm text-m-muted">If it isn’t verified by {new Date(d.expiresAt).toLocaleString()}, the setup is released{d.ownAddress ? ", along with your sign-up," : ""} so nobody can hold a domain they don’t control.</p>}
         </>}
-        {d.status === "active" && <p>Mail for {d.domain} now arrives in Mac Tidar Mail, end-to-end encrypted.{d.ownAddress && <> Your own mailbox, <b>{d.ownAddress}</b>, is ready.</>}</p>}
+        {d.status === "active" && <LiveChecklist d={d} team={team}
+          addTeam={() => { setAdding(true); teamSection.current?.scrollIntoView({ behavior: "smooth", block: "start" }); }}
+          addLogo={() => fileInput.current?.click()} showRecords={() => setShowRecords(true)} />}
         {d.status === "suspended" && <p>{d.suspendedFor === "abuse" ? "Sending is paused for this domain. Contact us to sort it out." : `Some records Mac Tidar Mail needs are missing or changed, so mail for ${d.domain} isn’t working. It starts again by itself once they’re back.`}</p>}
       </div>
 
@@ -169,11 +177,11 @@ export function DomainSetup({ d, onChange, onRemoved }: { d: DomainView; onChang
 
       {d.web && !d.web.off && (d.web.enabled || d.checks.web) && <WebAddress d={d} onChange={onChange} />}
 
-      <Section title="Team" icon="group">
+      <div ref={teamSection} className="scroll-mt-4"><Section title="Team" icon="group">
         {d.status === "pending"
           ? <p className="t-body-sm text-m-muted flex items-center gap-2"><Icon name="lock" className="text-[16px]" />Unlocks once {d.domain} is verified. Then you can create addresses for your team.</p>
-          : <People domain={d.domain} />}
-      </Section>
+          : <People domain={d.domain} list={team} setList={setTeam} loadError={teamError} adding={adding} setAdding={setAdding} />}
+      </Section></div>
 
       <div className="pt-4 border-t border-m-line">
         {d.status === "pending"
@@ -181,6 +189,51 @@ export function DomainSetup({ d, onChange, onRemoved }: { d: DomainView; onChang
           : !d.ownAddress && <Btn tone="danger" disabled={!!busy} onClick={() => { if (confirm(`Disconnect ${d.domain} from Mac Tidar Mail?`)) void act("remove", async () => { await mailApi.removeDomain(d.domain); onRemoved(); }); }}>Disconnect domain</Btn>}
       </div>
     </article>
+  );
+}
+
+// "You're live": once the domain is verified, the few things left to do, each ticking itself off.
+function LiveChecklist({ d, team, addTeam, addLogo, showRecords }: { d: DomainView; team: TeamList | null; addTeam: () => void; addLogo: () => void; showRecords: () => void }) {
+  const owner = team?.people.find(p => p.owner);
+  const others = team?.people.filter(p => !p.owner).length ?? 0;
+  const w = d.web;
+  const items: { done: boolean; title: string; text: string; action?: ReactNode }[] = [
+    ...(d.ownAddress ? [{
+      done: owner?.status === "active", title: "Open your mailbox",
+      text: owner?.status === "active" ? `${d.ownAddress} is set up.` : `Sign in as ${d.ownAddress} once; you’ll create your encrypted mailbox and save a recovery file.`,
+      action: owner?.status === "active" ? undefined : <a href={`/app/?address=${encodeURIComponent(d.ownAddress)}`} className="px-3 py-1.5 rounded-m-lg t-headline-sm bg-m-brand text-m-on-brand hover:bg-m-brand-hover">Open your mailbox</a>,
+    }] : []),
+    { done: others > 0, title: "Add your team", text: others > 0 ? `${others} ${others === 1 ? "person has" : "people have"} an address on ${d.domain}.` : "Give each person an address; they get an invite with a temporary password.",
+      action: <Btn onClick={addTeam}>{others > 0 ? "Add someone" : "Add a person"}</Btn> },
+    { done: !!d.logoUrl, title: "Add your logo", text: d.logoUrl ? "It appears at the top of everyone’s inbox." : "It appears at the top of everyone’s inbox and in your emails.",
+      action: d.logoUrl ? undefined : <Btn onClick={addLogo}>Upload logo</Btn> },
+    ...(w && !w.off ? [{
+      done: w.status === "active", title: `Web address: ${w.host}`,
+      text: w.status === "active" ? "Your team can sign in there, with your logo from the first screen."
+        : w.enabled || d.checks.web ? "Being set up. We’ll email you when it’s ready, usually within 30 minutes."
+        : `Optional: add the “Web address” record to open mail at ${w.host}.`,
+      action: w.status === "active" ? <a href={`https://${w.host}/app/`} className="px-3 py-1.5 rounded-m-lg t-headline-sm bg-m-low text-m-text hover:bg-m-mid">Open</a>
+        : !(w.enabled || d.checks.web) ? <Btn onClick={showRecords}>Show the record</Btn> : undefined,
+    }] : []),
+  ];
+  const done = items.filter(i => i.done).length;
+  return (
+    <div className="rounded-m-xl border border-m-success/30 bg-m-success/5 p-4 space-y-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <b className="flex items-center gap-2 t-headline-md text-m-text"><Icon name="check_circle" className="text-[22px] text-m-success" fill />{d.domain} is live</b>
+        <span className="t-label-md text-m-muted">{done} of {items.length} done</span>
+      </div>
+      <p className="t-body-sm text-m-muted">Mail for {d.domain} now arrives in Mac Tidar Mail, end-to-end encrypted. A few things left:</p>
+      <ol className="space-y-2">
+        {items.map(i => (
+          <li key={i.title} className="flex flex-wrap items-center gap-3 rounded-m-lg bg-m-card border border-m-line px-3 py-2">
+            <Icon name={i.done ? "check_circle" : "radio_button_unchecked"} className={`text-[20px] ${i.done ? "text-m-success" : "text-m-muted"}`} fill={i.done} />
+            <span className="flex-1 min-w-[12rem]"><b className={`block t-body-md ${i.done ? "text-m-muted line-through" : "text-m-text"}`}>{i.title}</b><span className="t-body-sm text-m-muted">{i.text}</span></span>
+            {i.action}
+          </li>
+        ))}
+      </ol>
+    </div>
   );
 }
 
@@ -213,16 +266,17 @@ function WebAddress({ d, onChange }: { d: DomainView; onChange: (d: DomainView) 
 }
 
 // The people on a domain: add (Cognito emails them an invite), resend, remove.
-function People({ domain }: { domain: string }) {
-  const [list, setList] = useState<{ people: PersonView[]; limit: number } | null>(null);
+type TeamList = { people: PersonView[]; limit: number };
+
+function People({ domain, list, setList, loadError, adding, setAdding }: {
+  domain: string; list: TeamList | null; setList: (l: TeamList) => void; loadError: string; adding: boolean; setAdding: (v: boolean) => void;
+}) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [adding, setAdding] = useState(false);
   const empty = { localPart: "", givenName: "", familyName: "", backupEmail: "" };
   const [form, setForm] = useState(empty);
-  useEffect(() => { mailApi.people(domain).then(setList, e => setError(errorMessage(e))); }, [domain]);
   const act = async (fn: () => Promise<void>) => { setBusy(true); setError(""); try { await fn(); } catch (e) { setError(errorMessage(e)); } finally { setBusy(false); } };
-  if (!list) return <p className="t-body-sm text-m-muted">{error || "Loading your team…"}</p>;
+  if (!list) return <p className="t-body-sm text-m-muted">{loadError || "Loading your team…"}</p>;
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value });
   return (
     <div className="space-y-2">
