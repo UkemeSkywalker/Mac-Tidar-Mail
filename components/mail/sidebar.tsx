@@ -3,6 +3,7 @@
 import { folderMatch, useMail } from "./store";
 import { BrandMark } from "../brand";
 import { useLiveSession } from "./live/gate";
+import { useOwnedDomains } from "./live/owned-domains";
 import { Icon, labelDot } from "./ui";
 
 const mailboxes: [string, string, string][] = [
@@ -13,6 +14,7 @@ const mailboxes: [string, string, string][] = [
 export function Sidebar() {
   const { box, folder, setFolder, compose, setDialog, sidebarOpen, setSidebarOpen, collapsed } = useMail();
   const { brand } = useLiveSession();
+  const owned = useOwnedDomains();
   const count = (id: string) => {
     const ms = box.messages.filter(m => folderMatch(id, m));
     if (id === "inbox") return new Set(ms.filter(m => !m.read && m.category === "primary").map(m => m.thread)).size;
@@ -83,6 +85,12 @@ export function Sidebar() {
             })}
           </div>
         </div>
+
+        {/* Domain owners: their setup page (team, logo, records, web address) is one click away. */}
+        {owned.length > 0 && <div className="px-space-xs pb-space-sm space-y-0.5">{owned.map(d => (
+          <a key={d.domain} href="/business/" className="w-full flex items-center gap-space-sm px-space-md py-space-xs rounded-m-lg text-m-sb-text hover:bg-m-sb-hover hover:text-m-sb-strong transition-colors">
+            <Icon name="domain" className="text-[18px]" /><span className="t-body-md truncate">Manage {d.domain}</span>
+          </a>))}</div>}
 
         <button type="button" onClick={() => setDialog({ kind: "settings", tab: "About" })} className="p-gutter bg-m-sb-footer text-left hover:brightness-105 flex items-center gap-space-sm">
           <Icon name="lock" className="text-[16px] text-m-sb-muted" />

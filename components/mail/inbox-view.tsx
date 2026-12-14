@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Category } from "./data";
 import { folderMatch, ThreadRow, useMail } from "./store";
+import { useOwnedDomains } from "./live/owned-domains";
 import { fmtListDate, Icon, IconButton, LabelChip, MenuItem, Popover, snoozeOptions, UrgentChip } from "./ui";
 
 const PAGE = 50;
@@ -231,6 +232,24 @@ function InboxZero() {
   );
 }
 
+/** Once, for a domain owner's first visit: where to manage the domain and add the team. */
+function OwnerWelcome({ address, company }: { address: string; company?: string }) {
+  const owned = useOwnedDomains();
+  const key = `mtmail-welcome:${address}`;
+  const [dismissed, setDismissed] = useState(() => { try { return localStorage.getItem(key) === "1"; } catch { return true; } });
+  const d = owned.find(x => address.endsWith(`@${x.domain}`)) ?? owned[0];
+  if (!d || dismissed) return null;
+  const close = () => { try { localStorage.setItem(key, "1"); } catch { /* storage blocked */ } setDismissed(true); };
+  return (
+    <div className="flex flex-wrap items-center gap-3 px-gutter-lg py-3 bg-m-brand-soft text-m-text">
+      <Icon name="celebration" className="text-[22px] text-m-primary" />
+      <span className="flex-1 min-w-[14rem] t-body-sm"><b>Welcome to {company ?? d.domain} on Mac Tidar Mail.</b> Add your team and manage {d.domain} any time from <b>Manage {d.domain}</b> in the sidebar.</span>
+      <a href="/business/" className="px-3 py-1.5 rounded-m-lg t-headline-sm bg-m-brand text-m-on-brand hover:bg-m-brand-hover">Add your team</a>
+      <button type="button" onClick={close} aria-label="Dismiss" className="p-1 rounded-m text-m-muted hover:text-m-text"><Icon name="close" className="text-[18px]" /></button>
+    </div>
+  );
+}
+
 export function ShortcutBar() {
   return (
     <div className="relative shrink-0 hidden md:flex items-center justify-between px-gutter-lg py-2 bg-m-low shadow-[0_-1px_6px_rgba(0,0,0,0.03)] border-t border-m-line z-20">
@@ -271,6 +290,7 @@ export function InboxView() {
           </div>
         </div>
         <Toolbar total={rows.length} />
+        {live && <OwnerWelcome address={live.address} company={live.brand?.name} />}
         {live && live.lockedKeys > 0 && (
           <div className="flex items-center justify-between gap-3 px-gutter-lg py-2 t-body-sm" style={{ background: "var(--chip-invoices-bg)", color: "var(--chip-invoices-fg)" }}>
             <span className="flex items-center gap-2"><Icon name="lock" className="text-[16px]" />Some older mail is locked after a password reset.</span>

@@ -42,7 +42,7 @@ export function useLiveSession(): LiveSession {
 }
 
 type Stage =
-  | { s: "signin"; error?: string } | { s: "totp"; error?: string } | { s: "newPassword"; error?: string }
+  | { s: "signin"; error?: string; info?: string } | { s: "totp"; error?: string } | { s: "newPassword"; error?: string }
   | { s: "forgot"; error?: string } | { s: "forgotCode"; error?: string } | { s: "working"; label: string }
   | { s: "signup"; error?: string } | { s: "confirmSignup"; error?: string; info?: string }
   | { s: "pick"; mailboxes: ServerMailbox[] } | { s: "switch"; mailboxes: ServerMailbox[]; error?: string }
@@ -260,7 +260,13 @@ export function LiveGate({ children }: { children: ReactNode }) {
     setOpened({ address: mb.address, displayName: mb.displayName, lockedKeys: mb.keyState ? lockedKeyCount(mb.keyState) : 0, brand: mb.brand ?? null });
     // Reopened after a reload: no password in memory.
     if (!password.current) {
-      if (!mb.keyState) { await signOut().catch(() => {}); return setStage({ s: "signin", error: "Sign in again to finish setting up your mailbox." }); }
+      // A new mailbox's key is made from the password, which a page reload doesn't have: ask for it
+      // once, with the address filled in, and say why (this isn't an error).
+      if (!mb.keyState) {
+        await signOut().catch(() => {});
+        setAddress(mb.address);
+        return setStage({ s: "signin", info: "One last step: enter your password to create your encrypted mailbox. Your password is what locks it, so only you can open it." });
+      }
       keyState.current = { state: mb.keyState, version: mb.keyVersion };
       const id = sessionRef.get(mb.address);
       if (isLocked(mb.address) || !dev.current || !id) return setStage({ s: "locked" });
@@ -338,7 +344,10 @@ export function LiveGate({ children }: { children: ReactNode }) {
     dev.current = device();
     const signup = new URLSearchParams(location.search).get("mode") === "signup" && !companyDomainFromHost();
     (async () => {
-      try { await getCurrentUser(); } catch { return setStage({ s: signup ? "signup" : "signin" }); }
+      // "Open your mailbox" links (from the setup page) fill in the address.
+      const prefill = new URLSearchParams(location.search).get("address");
+      if (prefill && /^[^@\s]+@[^@\s]+$/.test(prefill)) setAddress(prefill.toLowerCase());
+      try { await getCurrentUser(); } catch { return setStage(signup ? { s: "signup" } : { s: "signin", ...(prefill ? { info: "Sign in to open your mailbox." } : {}) }); }
       await afterSignIn();
     })().catch(() => signOut().catch(() => {}).finally(() => setStage({ s: "signin" })));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on load
@@ -427,6 +436,7 @@ export function LiveGate({ children }: { children: ReactNode }) {
       return wrap(<div className="min-h-dvh grid place-items-center bg-m-canvas text-m-muted"><div className="flex items-center gap-3 t-body-md"><span className="w-4 h-4 rounded-full border-2 border-m-brand border-t-transparent animate-spin" />{stage.label}</div></div>);
     case "signin":
       return wrap(<Shell brand={signinBrand} title="Sign in" subtitle={signinBrand ? `Use your @${typedDomain} address.` : "Use your @mactidar.com address, or your address on your company’s domain."}>
+        {stage.info && <p className="t-body-sm text-m-text bg-m-low rounded-m-lg px-3 py-2 flex items-start gap-2"><Icon name="info" className="text-[18px] text-m-primary shrink-0 mt-0.5" />{stage.info}</p>}
         <form className="space-y-4" onSubmit={e => { const f = form(e); setKeepSignedIn(f.get("keep") === "on"); run(() => doSignIn(field(f, "password")), error => ({ s: "signin", error })); }}>
           <AddressField value={address} onChange={setAddress} autoComplete="username" />
           <PasswordField label="Password" name="password" autoComplete="current-password" required />
