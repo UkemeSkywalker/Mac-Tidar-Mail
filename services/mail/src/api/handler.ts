@@ -21,7 +21,7 @@ import { draftSk, folderGsi1, mailboxPk, META_SK, ownerGsi1, SETTINGS_SK, type D
 import { Conflict as SendConflict, sendMessage } from "./send";
 import { validateSend } from "./send-validate";
 import { displayNameOf, NEW_MAILBOX_DAILY_LIMIT, parseAddress, parseBackupEmail, parseLocalPart, parseName, reservationKey, type Reservation } from "../shared/accounts";
-import { ALL_CLAIMS, ALL_DOMAINS, OPTIONAL_CHECKS, ALL_PURGES, CLAIM_PREFIX, checkDns, checkOwnership, claimKey, DOMAIN_DAILY_RECIPIENT_LIMIT, dnsRecords, domainDirectory, domainKey, domainsGsi1, evaluate, isReady, LOGO_TYPES, logoPrefix, MAX_CLAIMS_PER_DOMAIN, MAX_DOMAINS_PER_ACCOUNT, MAX_LOGO_BYTES, MAX_PEOPLE_PER_DOMAIN, NO_CLAIM_CHECKS, ownershipRecord, ownsAddressOn, parseDisplayName, parseDomain, pendingExpiry, PERSON_PREFIX, personKey, purgeKey, REMIND_AFTER_MS, SIGNUP_PREFIX, uploadPrefix, WARN_AFTER_MS, type ClaimChecks, type ClaimItem, type DnsRecord, type DomainItem, type PersonItem, type PurgeItem, type Resolver, type SignupItem } from "../shared/domains";
+import { ALL_CLAIMS, ALL_DOMAINS, ALL_SIGNUPS, isDisplaceable, OPTIONAL_CHECKS, signupKey, ALL_PURGES, CLAIM_PREFIX, checkDns, checkOwnership, claimKey, DOMAIN_DAILY_RECIPIENT_LIMIT, dnsRecords, domainDirectory, domainKey, domainsGsi1, evaluate, isReady, LOGO_TYPES, logoPrefix, MAX_CLAIMS_PER_DOMAIN, MAX_DOMAINS_PER_ACCOUNT, MAX_LOGO_BYTES, MAX_PEOPLE_PER_DOMAIN, NO_CLAIM_CHECKS, ownershipRecord, ownsAddressOn, parseDisplayName, parseDomain, pendingExpiry, PERSON_PREFIX, personKey, purgeKey, REMIND_AFTER_MS, SIGNUP_PREFIX, uploadPrefix, WARN_AFTER_MS, type ClaimChecks, type ClaimItem, type DnsRecord, type DomainItem, type PersonItem, type PurgeItem, type Resolver, type SignupItem } from "../shared/domains";
 import { BadRequest, FOLDERS, validateKeyState, validatePatch, validateSettings, validateSks } from "./validate";
 
 /** Sessions per account; each signed-in browser holds one. */
@@ -237,7 +237,13 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
    * Ends a claim. "expired" and "lost" also delete a Business sign-up's account (its address is on
    * a domain it never got); "cancelled" is the owner removing it themselves and keeps the account.
    */
-  async function releaseClaim(c: ClaimItem, reason: "expired" | "lost" | "cancelled") {
+  async function releaseClaim(c: ClaimItem, reason: "expired" | "lost" | "cancelled" | "displaced") {
+    if (reason === "displaced") await notify(c.ownerAddress, `Your setup for ${c.domain} was removed`, {
+      preview: `Your setup for ${c.domain} made no progress in a day.`, title: `Your setup for ${c.domain} was removed`,
+      body: [`Your setup for **${c.domain}** had no DNS records in place after a day, and someone else has started setting up ${c.domain}, so yours made way.`,
+        ownsAddressOn(c.ownerAddress, c.domain) ? `Your sign-up for **${c.ownerAddress}** was removed with it. If ${c.domain} is yours, sign up again and add the records; the first ownership record to appear wins.` : `If ${c.domain} is yours, connect it again and add the records; the first ownership record to appear wins.`],
+      button: toSetup,
+    }, brandOf(c));
     if (reason === "expired") await notify(c.ownerAddress, `${c.domain} was released`, {
       preview: `${c.domain} wasn't verified within 3 days.`, title: `${c.domain} was released`,
       body: [`**${c.domain}** wasn't verified within 3 days, so it has been released from Mac Tidar Mail.`,
@@ -252,7 +258,10 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     await deleteBrandObject(c.pendingLogoKey);
     const [{ Item: meta }, others] = await Promise.all([ddb.send(new GetCommand({ TableName: T, Key: domainKey(c.domain), ConsistentRead: true })), claimsFor(c.domain)]);
     if (!meta && others.every(o => o.ownerSub === c.ownerSub)) await removeDomainIdentity(c.domain);
-    if (reason !== "cancelled" && users && ownsAddressOn(c.ownerAddress, c.domain)) await users.remove(c.ownerAddress);
+    if (reason !== "cancelled" && users && ownsAddressOn(c.ownerAddress, c.domain)) {
+      await users.remove(c.ownerAddress);
+      await ddb.send(new DeleteCommand({ TableName: T, Key: signupKey(c.domain, c.ownerAddress) }));
+    }
     console.log(JSON.stringify({ event: "claim-released", reason }));
   }
 
@@ -462,6 +471,24 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       }
       start = page.LastEvaluatedKey;
     } while (start);
+    // Business sign-ups that never set up their domain within the pending window: their account
+    // (and the address it holds) goes. Ones with a setup in progress, or now on a verified domain, stay.
+    let abandoned = 0;
+    start = undefined;
+    do {
+      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :s", ExpressionAttributeValues: { ":s": ALL_SIGNUPS }, ExclusiveStartKey: start }));
+      for (const x of (page.Items ?? []) as SignupItem[]) {
+        try {
+          if (pendingExpiry(x.createdAt).getTime() > Date.now()) continue;
+          const domain = x.address.split("@")[1]!;
+          const [claims, { Item: person }] = await Promise.all([claimsFor(domain), ddb.send(new GetCommand({ TableName: T, Key: personKey(domain, x.address), ConsistentRead: true }))]);
+          if (claims.some(c => c.ownerAddress === x.address)) continue; // still setting up; the claim's own expiry handles it
+          if (!person && users) { await users.remove(x.address); abandoned++; }
+          await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk } }));
+        } catch (e) { counts.failed++; console.error(JSON.stringify({ event: "signup-cleanup-failed", name: (e as Error).name })); }
+      }
+      start = page.LastEvaluatedKey;
+    } while (start);
     let purged = 0;
     start = undefined;
     do {
@@ -482,8 +509,8 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       }
       start = page.LastEvaluatedKey;
     } while (start);
-    console.log(JSON.stringify({ event: "domains-checked", ...counts, purged }));
-    return { ...counts, purged };
+    console.log(JSON.stringify({ event: "domains-checked", ...counts, purged, abandoned }));
+    return { ...counts, purged, abandoned };
   }
 
   async function listPeople(domain: string): Promise<PersonItem[]> {
@@ -944,7 +971,12 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         const [{ Item: meta }, claims] = await Promise.all([ddb.send(new GetCommand({ TableName: T, Key: domainKey(domain) })), claimsFor(domain)]);
         if (meta) throw new Conflict("That domain already uses Mac Tidar Mail. Ask whoever manages it for an address.");
         if (claims.some(c => c.ownerSub === sub)) throw new Conflict("You're already setting up that domain.");
-        if (claims.length >= MAX_CLAIMS_PER_DOMAIN) throw new Conflict("Too many people are setting up that domain right now. Try again in a few days.");
+        if (claims.length >= MAX_CLAIMS_PER_DOMAIN) {
+          // Full: make way by removing the oldest setup that has made no DNS progress in a day.
+          const stale = claims.filter(c => isDisplaceable(c)).sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+          if (!stale) throw new Conflict("Too many people are setting up that domain right now. Try again in a few days.");
+          await releaseClaim(stale, "displaced");
+        }
         const { dkimTokens } = await domainIdentity(domain);
         if (dkimTokens.length !== 3) throw new Error("SES returned no DKIM tokens");
         const now = new Date().toISOString();

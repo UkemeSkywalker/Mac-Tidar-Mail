@@ -14,6 +14,22 @@ export const DOMAIN_DAILY_RECIPIENT_LIMIT = 500;
 export const PENDING_DOMAIN_DAYS = 3;
 /** People setting up the same domain at once; only the one whose ownership record appears wins. */
 export const MAX_CLAIMS_PER_DOMAIN = 25;
+/** A setup with no DNS progress after this long no longer holds a place: a new one can take it. */
+export const DISPLACEABLE_AFTER_MS = 86400_000;
+/** Business sign-ups in progress per backup email (stops one person signing up as many companies). */
+export const MAX_SIGNUPS_PER_EMAIL = 3;
+/** Every pending Business sign-up shares one gsi2 partition, so the daily task can find abandoned ones. */
+export const ALL_SIGNUPS = "SIGNUPS";
+export const signupsByEmail = (email: string) => `SIGNUPEMAIL#${email.toLowerCase()}`;
+
+/**
+ * True when a claim no longer deserves its place: older than a day with no sign of DNS work
+ * (no ownership record, no DKIM records, no MX). A real owner who has started on their records
+ * is never displaced.
+ */
+export function isDisplaceable(c: { createdAt: string; checks: { ownership?: boolean; dkimRecords?: boolean; mx?: boolean } }, now = Date.now()): boolean {
+  return now - Date.parse(c.createdAt) >= DISPLACEABLE_AFTER_MS && !c.checks.ownership && !c.checks.dkimRecords && !c.checks.mx;
+}
 /** Reminders to a pending claim's owner, by its age. */
 export const REMIND_AFTER_MS = 86400_000;
 export const WARN_AFTER_MS = 2 * 86400_000;
@@ -78,7 +94,13 @@ export interface ClaimItem {
 }
 
 /** A business sign-up's address on a domain that isn't verified yet, so the winner can remove the others'. */
-export interface SignupItem { pk: string; sk: string; type: "signup"; address: string; createdAt: string; expiresAt: number }
+export interface SignupItem {
+  pk: string; sk: string; type: "signup"; address: string; createdAt: string; expiresAt: number;
+  /** The sign-up's backup email, to limit sign-ups per email (gsi1 `SIGNUPEMAIL#<email>`). */
+  email?: string; gsi1pk?: string; gsi1sk?: string;
+  /** gsi2 `SIGNUPS`: listed by the daily task, which removes ones that never set up their domain. */
+  gsi2pk?: typeof ALL_SIGNUPS; gsi2sk?: string;
+}
 
 export const domainKey = (domain: string) => ({ pk: `DOMAIN#${domain}`, sk: "META" as const });
 export const CLAIM_PREFIX = "CLAIM#";

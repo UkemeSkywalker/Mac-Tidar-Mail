@@ -163,7 +163,7 @@ data "aws_iam_policy_document" "auth" {
   statement {
     sid       = "ReadReservationsAndMailboxes"
     actions   = ["dynamodb:GetItem", "dynamodb:Query"]
-    resources = [var.table_arn]
+    resources = [var.table_arn, "${var.table_arn}/index/*"] # gsi1: Business sign-ups per backup email
   }
   statement {
     # Business sign-ups record their address on the domain, so the domain's eventual owner can remove the others.

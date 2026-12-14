@@ -13,7 +13,7 @@ import type { CustomMessageTriggerEvent, PreSignUpTriggerEvent } from "aws-lambd
 import { parseAddress, parseLocalPart, reservationKey, validateBusinessProfile, validateProfile, type Reservation } from "../shared/accounts";
 import { mailboxPk, META_SK } from "../shared/table";
 import { renderEmail, type EmailBrand, type EmailContent } from "../shared/email";
-import { CLAIM_PREFIX, domainKey, MAX_CLAIMS_PER_DOMAIN, parseDomain, PENDING_DOMAIN_DAYS, personKey, signupKey, type DomainItem, type SignupItem } from "../shared/domains";
+import { ALL_SIGNUPS, CLAIM_PREFIX, domainKey, isDisplaceable, MAX_CLAIMS_PER_DOMAIN, MAX_SIGNUPS_PER_EMAIL, parseDomain, signupsByEmail, type ClaimItem, PENDING_DOMAIN_DAYS, personKey, signupKey, type DomainItem, type SignupItem } from "../shared/domains";
 
 export interface AuthConfig { table: string; signupDomain: string; localDomains: string[]; /** Where published company logos are served (CloudFront). */ brandUrl?: string }
 export interface AuthDeps { ddb: DynamoDBDocumentClient; cognito: CognitoIdentityProviderClient; config: AuthConfig; now?: () => Date }
@@ -61,17 +61,22 @@ export function createHandler({ ddb, cognito, config, now = () => new Date() }: 
       if (parseDomain(domain, config.localDomains) !== domain) throw new Error();
     } catch { throw new Error("Use an address on your company's domain, like you@yourcompany.com."); }
     const address = `${local}@${domain}`;
-    const [{ Item: d }, { Item: meta }, claimCount] = await Promise.all([
+    const [{ Item: d }, { Item: meta }, claimList] = await Promise.all([
       ddb.send(new GetCommand({ TableName: config.table, Key: domainKey(domain) })),
       ddb.send(new GetCommand({ TableName: config.table, Key: { pk: mailboxPk(address), sk: META_SK } })),
-      ddb.send(new QueryCommand({ TableName: config.table, KeyConditionExpression: "pk = :p AND begins_with(sk, :c)", ExpressionAttributeValues: { ":p": domainKey(domain).pk, ":c": CLAIM_PREFIX }, Select: "COUNT" })),
+      ddb.send(new QueryCommand({ TableName: config.table, KeyConditionExpression: "pk = :p AND begins_with(sk, :c)", ExpressionAttributeValues: { ":p": domainKey(domain).pk, ":c": CLAIM_PREFIX }, ProjectionExpression: "createdAt, checks" })),
     ]);
     if (d) throw new Error(`${(d as DomainItem).displayName} already uses Mac Tidar Mail. Ask whoever manages it for an address.`);
     if (meta) throw new Error("That address is taken. Please choose another.");
-    validateBusinessProfile(event.request.userAttributes, [domain, ...config.localDomains]);
-    if ((claimCount?.Count ?? 0) >= MAX_CLAIMS_PER_DOMAIN) throw new Error("Too many people are setting up that domain right now. Try again in a few days.");
+    const { email } = validateBusinessProfile(event.request.userAttributes, [domain, ...config.localDomains]);
+    // Stale setups (no DNS progress after a day) don't count: the API displaces them when this one connects.
+    const holding = ((claimList?.Items ?? []) as Pick<ClaimItem, "createdAt" | "checks">[]).filter(c => !isDisplaceable(c, now().getTime()));
+    if (holding.length >= MAX_CLAIMS_PER_DOMAIN) throw new Error("Too many people are setting up that domain right now. Try again in a few days.");
+    const byEmail = await ddb.send(new QueryCommand({ TableName: config.table, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :e", ExpressionAttributeValues: { ":e": signupsByEmail(email) }, Select: "COUNT" }));
+    if ((byEmail?.Count ?? 0) >= MAX_SIGNUPS_PER_EMAIL) throw new Error(`This backup email is already used for ${MAX_SIGNUPS_PER_EMAIL} business sign-ups in progress. Finish or cancel one first.`);
     const at2 = now();
-    const signup: SignupItem = { ...signupKey(domain, address), type: "signup", address, createdAt: at2.toISOString(), expiresAt: Math.floor(at2.getTime() / 1000) + (PENDING_DOMAIN_DAYS + 4) * 86400 };
+    const signup: SignupItem = { ...signupKey(domain, address), type: "signup", address, createdAt: at2.toISOString(), expiresAt: Math.floor(at2.getTime() / 1000) + (PENDING_DOMAIN_DAYS + 4) * 86400,
+      email, gsi1pk: signupsByEmail(email), gsi1sk: address, gsi2pk: ALL_SIGNUPS, gsi2sk: at2.toISOString() };
     await ddb.send(new PutCommand({ TableName: config.table, Item: signup }));
     console.log(JSON.stringify({ event: "pre-sign-up-business-ok" }));
     return event;
