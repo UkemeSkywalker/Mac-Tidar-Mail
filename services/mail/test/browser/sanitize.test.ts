@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { sanitizeEmailHtml } from "../../../../components/mail/live/sanitize";
+import { claimedHost, isMismatched, sanitizeEmailHtml, splitTextLinks } from "../../../../components/mail/live/sanitize";
 
 const clean = (html: string, inline: Record<string, string> = {}) => sanitizeEmailHtml(html, inline);
 
@@ -26,10 +26,43 @@ describe("HTML email sanitizer", () => {
     expect(r.html).toContain("data:image/png;base64");
     expect(r.blockedImages).toBe(0);
   });
-  it("opens links in a new tab without a referrer", () => {
-    const { html } = clean(`<a href="https://mactidar.com">site</a><a href="mailto:a@b.com">mail</a>`);
-    expect(html).toMatch(/<a href="https:\/\/mactidar\.com" target="_blank" rel="noopener noreferrer">/);
+  it("opens shown links in a new tab without a referrer, with the real destination on hover", () => {
+    const { html } = sanitizeEmailHtml(`<a href="https://mactidar.com">site</a><a href="mailto:a@b.com">mail</a>`, {}, { links: true });
+    expect(html).toMatch(/<a href="https:\/\/mactidar\.com" target="_blank" rel="noopener noreferrer" title="https:\/\/mactidar\.com">/);
     expect(html).toMatch(/href="mailto:a@b\.com" target="_blank"/);
+  });
+});
+
+describe("links and images are off until shown", () => {
+  const mail = `<p>Your order <a href="https://shop.example/track?id=1">track it</a> or <a href="mailto:help@shop.example">ask</a></p><img src="https://cdn.shop.example/banner.png">`;
+  it("turns links into plain text by default, keeping where they'd go on hover, and counts them", () => {
+    const r = clean(mail);
+    expect(r.html).not.toMatch(/href=/);
+    expect(r.html).toContain('title="Link hidden: https://shop.example/track?id=1"');
+    expect(r.html).toContain("track it");
+    expect(r).toMatchObject({ links: 2, blockedImages: 1 });
+  });
+  it("shows links and https images when chosen, never plain-http images", () => {
+    const r = sanitizeEmailHtml(`${mail}<img src="http://plain.example/x.png">`, {}, { links: true, images: true });
+    expect(r.html).toContain('href="https://shop.example/track?id=1"');
+    expect(r.html).toContain('src="https://cdn.shop.example/banner.png"');
+    expect(r.html).not.toContain("plain.example");
+  });
+  it("flags a link whose text names another site, but not subdomains or ordinary words", () => {
+    const r = sanitizeEmailHtml(`<a href="https://evil.example/login">paypal.com</a><a href="https://login.paypal.com/x">paypal.com</a><a href="https://shop.example">Click here</a>`, {}, { links: true });
+    expect(r.suspiciousLinks).toBe(1);
+    expect(r.html).toMatch(/<a href="https:\/\/evil\.example\/login"[^>]*data-mt-link="suspicious"/);
+    expect(r.html).toContain("goes to evil.example, not paypal.com");
+  });
+  it("finds links in plain-text mail without swallowing trailing punctuation", () => {
+    expect(splitTextLinks("See https://a.example/x?y=1. Then https://b.example!")).toEqual([
+      { text: "See " }, { href: "https://a.example/x?y=1", text: "https://a.example/x?y=1" }, { text: ". Then " }, { href: "https://b.example", text: "https://b.example" }, { text: "!" }]);
+  });
+  it("knows which site an address-looking text claims", () => {
+    expect(claimedHost("https://www.PayPal.com/signin")).toBe("paypal.com");
+    expect(claimedHost("Click here")).toBeNull();
+    expect(isMismatched("paypal.com", "https://paypal.com.evil.example/")).toBe(true);
+    expect(isMismatched("paypal.com", "mailto:x@paypal.com")).toBe(false);
   });
 });
 

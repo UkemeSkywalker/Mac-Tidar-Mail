@@ -25,8 +25,9 @@ locals {
     "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
     "style-src 'self' 'unsafe-inline'",
     "font-src 'self'",
-    # Company logos: published ones from CloudFront, a pending one previewed straight from the bucket.
-    "img-src 'self' data: blob: ${var.brand_url} https://${var.brand_bucket_host}",
+    # Company logos (CloudFront, or a pending one from the bucket), and remote images in an email
+    # once the reader chooses to show them (https only; they're off by default, see sanitize.ts).
+    "img-src 'self' data: blob: https:",
     "connect-src 'self' ${var.api_url} ${var.ws_url} https://cognito-idp.${var.cognito_region}.amazonaws.com https://${var.mail_bucket}.s3.${var.mail_bucket_region}.amazonaws.com https://${var.brand_bucket_host}",
     "worker-src 'self' blob:",
     "frame-src 'self' blob:",

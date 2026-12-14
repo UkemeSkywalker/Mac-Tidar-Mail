@@ -7,7 +7,7 @@ import type { ServerMessage } from "./api";
 import { misleadingName } from "./trust";
 
 export interface LiveLabel { id: string; name: string; tone: LabelTone }
-export interface LiveSettings { v: 1; labels: LiveLabel[]; signature: string; density: Settings["density"]; notifications: boolean }
+export interface LiveSettings { v: 1; labels: LiveLabel[]; signature: string; density: Settings["density"]; notifications: boolean; trustedSenders?: string[] }
 
 const newLabelId = () => `l${crypto.getRandomValues(new Uint32Array(2)).join("").slice(0, 14)}`;
 
