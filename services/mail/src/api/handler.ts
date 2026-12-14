@@ -10,13 +10,18 @@ import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyStructured
 import { normalizeAddress } from "../crypto/keys";
 import { CreateEmailIdentityCommand, DeleteEmailIdentityCommand, GetEmailIdentityCommand, SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
 import { authoritativeResolver, DnsUnavailable } from "../shared/dns";
+import { renderEmail, type EmailContent, type EmailRecord } from "../shared/email";
+import { MAC_TIDAR_MARK_PNG } from "../shared/assets/mark";
+import MailComposer from "nodemailer/lib/mail-composer";
+import { CloudFrontClient } from "@aws-sdk/client-cloudfront";
+import { cloudFrontWebHosts, webHostName, type WebHost, type WebHosts } from "../shared/webhost";
 import { randomBytes } from "node:crypto";
 import { AdminCreateUserCommand, AdminDeleteUserCommand, AdminGetUserCommand, CognitoIdentityProviderClient } from "@aws-sdk/client-cognito-identity-provider";
 import { draftSk, folderGsi1, mailboxPk, META_SK, ownerGsi1, SETTINGS_SK, type DraftItem, type Folder, type MailboxMeta, type MessageItem, type SettingsItem } from "../shared/table";
 import { Conflict as SendConflict, sendMessage } from "./send";
 import { validateSend } from "./send-validate";
 import { displayNameOf, NEW_MAILBOX_DAILY_LIMIT, parseAddress, parseBackupEmail, parseLocalPart, parseName, reservationKey, type Reservation } from "../shared/accounts";
-import { ALL_CLAIMS, ALL_DOMAINS, ALL_PURGES, CLAIM_PREFIX, checkDns, checkOwnership, claimKey, DOMAIN_DAILY_RECIPIENT_LIMIT, dnsRecords, domainDirectory, domainKey, domainsGsi1, evaluate, isReady, LOGO_TYPES, logoPrefix, MAX_CLAIMS_PER_DOMAIN, MAX_DOMAINS_PER_ACCOUNT, MAX_LOGO_BYTES, MAX_PEOPLE_PER_DOMAIN, NO_CLAIM_CHECKS, ownershipRecord, ownsAddressOn, parseDisplayName, parseDomain, pendingExpiry, PERSON_PREFIX, personKey, purgeKey, REMIND_AFTER_MS, SIGNUP_PREFIX, uploadPrefix, WARN_AFTER_MS, type ClaimChecks, type ClaimItem, type DnsRecord, type DomainItem, type PersonItem, type PurgeItem, type Resolver, type SignupItem } from "../shared/domains";
+import { ALL_CLAIMS, ALL_DOMAINS, OPTIONAL_CHECKS, ALL_PURGES, CLAIM_PREFIX, checkDns, checkOwnership, claimKey, DOMAIN_DAILY_RECIPIENT_LIMIT, dnsRecords, domainDirectory, domainKey, domainsGsi1, evaluate, isReady, LOGO_TYPES, logoPrefix, MAX_CLAIMS_PER_DOMAIN, MAX_DOMAINS_PER_ACCOUNT, MAX_LOGO_BYTES, MAX_PEOPLE_PER_DOMAIN, NO_CLAIM_CHECKS, ownershipRecord, ownsAddressOn, parseDisplayName, parseDomain, pendingExpiry, PERSON_PREFIX, personKey, purgeKey, REMIND_AFTER_MS, SIGNUP_PREFIX, uploadPrefix, WARN_AFTER_MS, type ClaimChecks, type ClaimItem, type DnsRecord, type DomainItem, type PersonItem, type PurgeItem, type Resolver, type SignupItem } from "../shared/domains";
 import { BadRequest, FOLDERS, validateKeyState, validatePatch, validateSettings, validateSks } from "./validate";
 
 /** Sessions per account; each signed-in browser holds one. */
@@ -52,6 +57,8 @@ export interface ApiDeps {
   dns?: Resolver;
   /** Accounts for people on customer domains. */
   users?: UserAdmin;
+  /** Companies' own web addresses (mail.<domain>) on CloudFront. Absent: the feature is off. */
+  webHosts?: WebHosts;
   presign?: (s3: S3Client, cmd: GetObjectCommand) => Promise<string>;
   /** A browser upload form for one logo (S3 presigned POST). */
   presignPost?: (s3: S3Client, p: { bucket: string; key: string; contentType: string }) => Promise<{ url: string; fields: Record<string, string> }>;
@@ -96,7 +103,7 @@ function parseBody(event: Event, maxChars = 600_000): unknown {
   catch { throw new BadRequest("Body must be JSON"); }
 }
 
-export function createHandler({ ddb, s3, ses, config, account, users, dns, presign = (c, cmd) => getSignedUrl(c, cmd, { expiresIn: 300 }),
+export function createHandler({ ddb, s3, ses, config, account, users, webHosts, dns, presign = (c, cmd) => getSignedUrl(c, cmd, { expiresIn: 300 }),
   presignPost = (c, p) => createPresignedPost(c, { Bucket: p.bucket, Key: p.key, Expires: 300, Fields: { "Content-Type": p.contentType },
     Conditions: [["content-length-range", 1, MAX_LOGO_BYTES], ["eq", "$Content-Type", p.contentType]] }) }: ApiDeps) {
   const T = config.table;
@@ -123,7 +130,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
   /** Re-checks a domain's DNS and SES status and saves the result. */
   async function refreshDomain(d: DomainItem): Promise<DomainItem> {
     const identity = await ses.send(new GetEmailIdentityCommand({ EmailIdentity: d.domain }));
-    const checks = await checkDns(d.domain, identity.DkimAttributes?.Status === "SUCCESS", config.region, await resolverFor(d.domain), d.dkimTokens);
+    const checks = await checkDns(d.domain, identity.DkimAttributes?.Status === "SUCCESS", config.region, await resolverFor(d.domain), d.dkimTokens, webHosts?.routingEndpoint);
     const now = new Date();
     const next: DomainItem = { ...d, ...evaluate(d, checks, now), checks, checkedAt: now.toISOString() };
     if (next.status !== "suspended") delete next.suspendedFor;
@@ -136,26 +143,55 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
     await ses.send(new DeleteEmailIdentityCommand({ EmailIdentity: domain })).catch(e => { if ((e as Error).name !== "NotFoundException") throw e; });
   }
 
-  /** Emails an account's backup address. Plain text, never links: people open the app themselves. */
-  async function notify(ownerAddress: string, subject: string, lines: string[]) {
+  /** The company an email is about: its name, and its logo (published, or still private while pending). */
+  type BrandSource = { name: string; logoKey?: string };
+  const brandOf = (x: DomainItem | ClaimItem): BrandSource => ({ name: x.displayName, logoKey: x.type === "domain" ? x.logoKey : x.pendingLogoKey });
+
+  /** The logo bytes, attached to the email itself (so a pending domain's logo never needs a public URL). */
+  async function logoAttachment(key: string | undefined): Promise<{ content: Buffer; contentType: string; ext: string } | null> {
+    if (!key || !config.brandBucket) return null;
+    try {
+      const r = await s3.send(new GetObjectCommand({ Bucket: config.brandBucket, Key: key }));
+      const ext = key.split(".").pop()!, contentType = Object.entries(LOGO_TYPES).find(([, e]) => e === ext)?.[0];
+      if (!r.Body || !contentType) return null;
+      return { content: Buffer.from(await r.Body.transformToByteArray()), contentType, ext };
+    } catch { return null; }
+  }
+
+  /**
+   * Emails an account's backup address: a branded HTML email (company logo inline) with a plain-text
+   * twin. Never links: people open the app themselves.
+   */
+  async function notify(ownerAddress: string, subject: string, content: EmailContent, brand?: BrandSource) {
     const acct = await account(ownerAddress).catch(() => null);
     if (!acct?.email || !acct.emailVerified) return;
-    const text = [`Hello,`, ``, ...lines, ``, `Mac Tidar Mail`].join("\n");
-    await ses.send(new SendEmailCommand({ FromEmailAddress: `Mac Tidar Mail <no-reply@${config.signupDomain}>`, Destination: { ToAddresses: [acct.email] },
-      Content: { Simple: { Subject: { Data: subject, Charset: "UTF-8" }, Body: { Text: { Data: text, Charset: "UTF-8" } } } } }))
-      .catch(e => console.error(JSON.stringify({ event: "notice-failed", name: (e as Error).name })));
+    const logo = await logoAttachment(brand?.logoKey);
+    const { html, text } = renderEmail(brand
+      ? { name: brand.name, tagline: "on Mac Tidar Mail", logo: logo ? "cid:logo" : undefined }
+      : { name: "Mac Tidar Mail", tagline: "End-to-end encrypted email", logo: "cid:logo" }, content);
+    const attachments = brand
+      ? (logo ? [{ filename: `logo.${logo.ext}`, content: logo.content, contentType: logo.contentType, cid: "logo", contentDisposition: "inline" as const }] : [])
+      : [{ filename: "mactidar.png", content: Buffer.from(MAC_TIDAR_MARK_PNG, "base64"), contentType: "image/png", cid: "logo", contentDisposition: "inline" as const }];
+    const from = `Mac Tidar Mail <no-reply@${config.signupDomain}>`;
+    try {
+      const raw = await new MailComposer({ from, to: acct.email, subject, text, html, attachments }).compile().build();
+      await ses.send(new SendEmailCommand({ FromEmailAddress: from, Destination: { ToAddresses: [acct.email] }, Content: { Raw: { Data: raw } } }));
+    } catch (e) { console.error(JSON.stringify({ event: "notice-failed", name: (e as Error).name })); }
   }
-  const openYourself = `Open mail.${config.signupDomain} yourself (don't use links in emails) and sign in`;
-  const setupPage = `mail.${config.signupDomain}/business`;
+  const openYourself = `Open **mail.${config.signupDomain}** yourself and sign in`;
+  const setupPage = `**mail.${config.signupDomain}/business**`;
 
   /** Tells a domain's owner (at their backup email) that it stopped or started working. */
-  async function noticeOwner(d: DomainItem, subject: string, line: string) {
-    await notify(d.ownerAddress, subject, [line, ``, `Domain: ${d.domain}`, ``, `${openYourself}, then go to ${setupPage} to see which DNS records need fixing.`]);
+  async function noticeOwner(d: DomainItem, subject: string, title: string, line: string) {
+    await notify(d.ownerAddress, subject, { preview: line, title, body: [line], facts: [["Domain", d.domain]], after: [`${openYourself}, then go to ${setupPage} to see which DNS records need fixing.`] }, brandOf(d));
   }
 
-  const recordLines = (records: DnsRecord[]) => records.map(r => `  ${r.type.padEnd(5)} ${r.host.padEnd(40)} ${r.priority !== undefined ? `${r.priority} ` : ""}${r.value}`);
-  const claimRecords = (c: ClaimItem) => [ownershipRecord(c.domain, c.token), ...dnsRecords(c.domain, c.dkimTokens, config.region)];
-  const missingLines = (c: ClaimItem) => claimRecords(c).filter(r => !c.checks[r.check] && r.check !== "spf" && r.check !== "dmarc").map(r => `  ${r.purpose}: ${r.type} ${r.host}`);
+  const PURPOSE_LABEL: Record<string, string> = { Ownership: "Ownership", DKIM: "DKIM", MX: "Mail delivery", SPF: "SPF", DMARC: "DMARC", "Web address": "Web address (optional)" };
+  const emailRecords = (records: DnsRecord[]): EmailRecord[] => records.map(r => ({ type: r.type, host: r.host, value: r.value, priority: r.priority, label: PURPOSE_LABEL[r.purpose] ?? r.purpose }));
+  const claimRecords = (c: ClaimItem) => [ownershipRecord(c.domain, c.token), ...dnsRecords(c.domain, c.dkimTokens, config.region, webHosts?.routingEndpoint)];
+  /** Records a claim still needs (SPF and DMARC are optional), for reminders. */
+  const missingRecords = (c: ClaimItem) => claimRecords(c).filter(r => !c.checks[r.check] && !OPTIONAL_CHECKS.has(r.check) && !(r.check === "dkim" && c.checks.dkimRecords));
+  const until = (iso: string) => new Date(iso).toUTCString().replace(/:\d\d GMT$/, " GMT");
 
   /** An identity SES may or may not still have; DKIM tokens are the same for everyone claiming it. */
   async function domainIdentity(domain: string): Promise<{ dkimTokens: string[]; dkimVerified: boolean }> {
@@ -196,10 +232,16 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
    * a domain it never got); "cancelled" is the owner removing it themselves and keeps the account.
    */
   async function releaseClaim(c: ClaimItem, reason: "expired" | "lost" | "cancelled") {
-    if (reason === "expired") await notify(c.ownerAddress, `${c.domain} was released`, [`${c.domain} wasn't verified within 3 days, so it has been released from Mac Tidar Mail.`,
-      ...(ownsAddressOn(c.ownerAddress, c.domain) ? [``, `Your sign-up for ${c.ownerAddress} has been removed with it. You're welcome to sign up again whenever the DNS records are ready.`] : [``, `You can connect it again whenever the DNS records are ready.`])]);
-    if (reason === "lost") await notify(c.ownerAddress, `${c.domain} was verified by someone else`, [`Someone else proved they control the DNS for ${c.domain} (their ownership record appeared first), so your setup has been removed.`,
-      ``, `If that wasn't someone from your company, check who can change the DNS for ${c.domain}.`]);
+    if (reason === "expired") await notify(c.ownerAddress, `${c.domain} was released`, {
+      preview: `${c.domain} wasn't verified within 3 days.`, title: `${c.domain} was released`,
+      body: [`**${c.domain}** wasn't verified within 3 days, so it has been released from Mac Tidar Mail.`,
+        ownsAddressOn(c.ownerAddress, c.domain) ? `Your sign-up for **${c.ownerAddress}** was removed with it. You're welcome to sign up again whenever the DNS records are ready.` : `You can connect it again whenever the DNS records are ready.`],
+    }, brandOf(c));
+    if (reason === "lost") await notify(c.ownerAddress, `${c.domain} was verified by someone else`, {
+      preview: `Someone else proved they control the DNS for ${c.domain}.`, title: `${c.domain} was verified by someone else`,
+      body: [`Someone else proved they control the DNS for **${c.domain}**: their ownership record appeared first, so your setup has been removed.`,
+        `If that wasn't someone from your company, check who can change the DNS for ${c.domain}.`],
+    }, brandOf(c));
     await ddb.send(new DeleteCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub) }));
     await deleteBrandObject(c.pendingLogoKey);
     const [{ Item: meta }, others] = await Promise.all([ddb.send(new GetCommand({ TableName: T, Key: domainKey(c.domain), ConsistentRead: true })), claimsFor(c.domain)]);
@@ -212,7 +254,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
   async function winClaim(c: ClaimItem, checks: ClaimChecks): Promise<DomainItem | null> {
     const now = new Date().toISOString();
     const logoKey = c.pendingLogoKey ? await publishLogo(c.domain, c.pendingLogoKey).catch(() => undefined) : undefined;
-    const domainChecks = { dkim: checks.dkim, mx: checks.mx, spf: checks.spf, dmarc: checks.dmarc, dkimRecords: checks.dkimRecords };
+    const domainChecks = { dkim: checks.dkim, mx: checks.mx, spf: checks.spf, dmarc: checks.dmarc, dkimRecords: checks.dkimRecords, ...(checks.web !== undefined ? { web: checks.web } : {}) };
     const d: DomainItem = { ...domainKey(c.domain), type: "domain", domain: c.domain, ownerSub: c.ownerSub, ownerAddress: c.ownerAddress, displayName: c.displayName,
       status: "active", dkimTokens: c.dkimTokens, checks: domainChecks, createdAt: c.createdAt, checkedAt: now, verifiedAt: now,
       ...(logoKey ? { logoKey } : {}), gsi1pk: domainsGsi1(c.ownerSub), gsi1sk: c.domain, gsi2pk: ALL_DOMAINS, gsi2sk: c.domain };
@@ -240,9 +282,15 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
     console.log(JSON.stringify({ event: "claim-won" }));
     for (const other of (await claimsFor(c.domain)).filter(o => o.ownerSub !== c.ownerSub)) await releaseClaim(other, "lost").catch(e => console.error(JSON.stringify({ event: "claim-release-failed", name: (e as Error).name })));
     await removeOtherSignups(c.domain, c.ownerAddress);
-    await notify(c.ownerAddress, `${c.domain} is live on Mac Tidar Mail`, [`Your DNS records for ${c.domain} are verified. Mail for ${c.domain} now arrives in Mac Tidar Mail, end-to-end encrypted.`, ``,
-      ownsAddressOn(c.ownerAddress, c.domain) ? `${openYourself} with ${c.ownerAddress} to open your mailbox, then go to ${setupPage} to add your team.` : `${openYourself}, then go to ${setupPage} to add your team.`]);
-    return d;
+    await notify(c.ownerAddress, `${c.domain} is live on Mac Tidar Mail`, {
+      preview: `Mail for ${c.domain} now arrives in Mac Tidar Mail.`, title: `${c.domain} is live`,
+      body: [`Your DNS records are verified. Mail for **${c.domain}** now arrives in Mac Tidar Mail, end-to-end encrypted.`,
+        ownsAddressOn(c.ownerAddress, c.domain) ? `${openYourself} with your address to open your mailbox, then go to ${setupPage} to add your team.` : `${openYourself}, then go to ${setupPage} to add your team.`],
+      facts: ownsAddressOn(c.ownerAddress, c.domain) ? [["Your address", c.ownerAddress]] : [["Domain", c.domain]],
+      after: checks.web ? [`Your web address, **mail.${c.domain}**, is being set up now. We'll email you when it's ready, usually within 30 minutes.`] : [],
+    }, { name: d.displayName, logoKey: d.logoKey });
+    // The optional mail.<domain> record was added with the others: set up the web address now.
+    return refreshWebHost(d).catch(e => { console.error(JSON.stringify({ event: "web-host-setup-failed", name: (e as Error).name, message: (e as Error).message?.slice(0, 300) })); return d; });
   }
 
   /** Business sign-ups on a domain someone else just won: their accounts go (people already added stay). */
@@ -259,7 +307,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
     const identity = await ses.send(new GetEmailIdentityCommand({ EmailIdentity: c.domain })).catch(e => { if ((e as Error).name === "NotFoundException") return null; throw e; });
     if (!identity) c = { ...c, dkimTokens: (await domainIdentity(c.domain)).dkimTokens }; // released and recreated; DKIM starts over
     const r = await resolverFor(c.domain);
-    const [dnsChecks, ownership] = await Promise.all([checkDns(c.domain, identity?.DkimAttributes?.Status === "SUCCESS", config.region, r, c.dkimTokens), checkOwnership(c.domain, c.token, r)]);
+    const [dnsChecks, ownership] = await Promise.all([checkDns(c.domain, identity?.DkimAttributes?.Status === "SUCCESS", config.region, r, c.dkimTokens, webHosts?.routingEndpoint), checkOwnership(c.domain, c.token, r)]);
     const checks: ClaimChecks = { ...dnsChecks, ownership };
     if (ownership && isReady(checks)) {
       const d = await winClaim(c, checks);
@@ -285,13 +333,22 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
           counts.checked++;
           if ("domain" in r) { counts.verified++; continue; }
           if (!("claim" in r)) continue;
-          const now = new Date().toISOString(), missing = missingLines(r.claim);
+          const now = new Date().toISOString(), missing = emailRecords(missingRecords(r.claim));
           if (age >= WARN_AFTER_MS && !c.warnedAt) {
-            await notify(c.ownerAddress, `${c.domain} will be released tomorrow`, [`${c.domain} still isn't verified. If it isn't by ${pendingExpiry(c.createdAt).toUTCString()}, it's released${ownsAddressOn(c.ownerAddress, c.domain) ? " along with your sign-up" : ""}.`, ``, `Still missing:`, ...missing, ``, `${openYourself}, then go to ${setupPage} for the exact records.`]);
+            await notify(c.ownerAddress, `${c.domain} will be released tomorrow`, {
+              preview: `${c.domain} still isn't verified.`, title: `${c.domain} will be released tomorrow`,
+              body: [`**${c.domain}** still isn't verified. If it isn't by **${until(pendingExpiry(c.createdAt).toISOString())}**, it's released${ownsAddressOn(c.ownerAddress, c.domain) ? " along with your sign-up" : ""}.`,
+                missing.length ? "These records still aren't there:" : "Your records are in place; Amazon is still confirming the DKIM records."],
+              records: missing, after: [`${openYourself}, then go to ${setupPage} for the exact records and a Verify now button.`],
+            }, brandOf(r.claim));
             await ddb.send(new UpdateCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub), UpdateExpression: "SET warnedAt = :t, remindedAt = if_not_exists(remindedAt, :t)", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": now } }));
             counts.reminded++;
           } else if (age >= REMIND_AFTER_MS && !c.remindedAt) {
-            await notify(c.ownerAddress, `${c.domain} is waiting for its DNS records`, [`We're checking ${c.domain} every 15 minutes, and these records aren't there yet:`, ...missing, ``, `DNS changes can take up to a few hours to show. ${openYourself}, then go to ${setupPage} for the exact records and a Verify now button.`]);
+            await notify(c.ownerAddress, `${c.domain} is waiting for its DNS records`, {
+              preview: `A few DNS records for ${c.domain} aren't there yet.`, title: `${c.domain} is waiting for its DNS records`,
+              body: [missing.length ? `We check **${c.domain}** every 15 minutes, and these records aren't there yet:` : `Your records for **${c.domain}** are in place; Amazon is still confirming the DKIM records. We'll email you the moment it's verified.`],
+              records: missing, after: [`${openYourself}, then go to ${setupPage} for the exact records and a Verify now button.`],
+            }, brandOf(r.claim));
             await ddb.send(new UpdateCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub), UpdateExpression: "SET remindedAt = :t", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": now } }));
             counts.reminded++;
           }
@@ -302,11 +359,67 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
       }
       start = page.LastEvaluatedKey;
     } while (start);
+    // Verified domains whose web address is being set up: follow it here too, so its "ready" email
+    // arrives within minutes instead of at the next daily check.
+    start = undefined;
+    do {
+      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :d", ExpressionAttributeValues: { ":d": ALL_DOMAINS }, ExclusiveStartKey: start }));
+      for (const d of (page.Items ?? []) as DomainItem[]) {
+        if (!d.webHost || d.webHost.status === "active") continue;
+        try { await refreshWebHost(d); } catch (e) { counts.failed++; console.error(JSON.stringify({ event: "web-host-check-failed", name: (e as Error).name, message: (e as Error).message?.slice(0, 300) })); }
+      }
+      start = page.LastEvaluatedKey;
+    } while (start);
     console.log(JSON.stringify({ event: "claims-checked", ...counts }));
     return counts;
   }
 
   /** Daily: release domains never verified, and re-check the rest (DNS can change at any time). */
+  /** Re-checks a company's mail.<domain>: its CNAME (on the domain's own nameservers) and CloudFront's side. */
+  /**
+   * The company's own web address, mail.<domain>: set up automatically once the domain is verified
+   * and its optional `mail` CNAME points at us (CloudFront needs that CNAME in place to issue the
+   * certificate), then followed until it's live.
+   */
+  async function refreshWebHost(d: DomainItem): Promise<DomainItem> {
+    if (!webHosts || d.status === "pending") return d;
+    if (!d.webHost) {
+      if (!d.checks.web) {
+        // Record removed: a later one sets the web address up again.
+        if (d.webOff) { await ddb.send(new UpdateCommand({ TableName: T, Key: domainKey(d.domain), UpdateExpression: "REMOVE webOff" })); return { ...d, webOff: undefined }; }
+        return d;
+      }
+      if (d.webOff) return d;
+      const host = webHostName(d.domain);
+      const { tenantId } = await webHosts.create(host, d.domain);
+      const created: WebHost = { host, tenantId, status: "pending", dns: true, certificate: null, createdAt: new Date().toISOString() };
+      try { await ddb.send(new UpdateCommand({ TableName: T, Key: domainKey(d.domain), UpdateExpression: "SET webHost = :w", ConditionExpression: "attribute_not_exists(webHost)", ExpressionAttributeValues: { ":w": created } })); }
+      catch (e) { await webHosts.disable(tenantId).catch(() => {}); throw e; }
+      console.log(JSON.stringify({ event: "web-host-created" }));
+      d = { ...d, webHost: created };
+    }
+    const dns = !!d.checks.web;
+    const cf = await webHosts.status(d.webHost!.tenantId);
+    const webHost: WebHost = { ...d.webHost!, dns, certificate: cf.certificate, status: cf.active && cf.certificate === "issued" ? "active" : "pending", checkedAt: new Date().toISOString() };
+    await ddb.send(new UpdateCommand({ TableName: T, Key: domainKey(d.domain), UpdateExpression: "SET webHost = :w", ConditionExpression: "attribute_exists(webHost)", ExpressionAttributeValues: { ":w": webHost } }));
+    if (d.webHost!.status !== "active" && webHost.status === "active") {
+      await notify(d.ownerAddress, `${webHost.host} is ready`, {
+        preview: `Your team can now sign in at ${webHost.host}.`, title: `${webHost.host} is ready`,
+        body: [`Mac Tidar Mail now opens at **${webHost.host}**, with your logo from the first screen. Everyone on ${d.domain} can sign in there; mail.mactidar.com keeps working too.`],
+        facts: [["Web address", webHost.host]],
+      }, brandOf(d));
+    }
+    return { ...d, webHost };
+  }
+
+  /** Stops serving a company's mail.<domain>; the CloudFront tenant is deleted later, once that's deployed. */
+  async function retireWebHost(d: DomainItem) {
+    if (!d.webHost || !webHosts) return;
+    await webHosts.disable(d.webHost.tenantId);
+    const purge = { pk: `TENANTPURGE#${d.webHost.tenantId}`, sk: "PURGE", tenantId: d.webHost.tenantId, createdAt: new Date().toISOString(), gsi2pk: "TENANTPURGES", gsi2sk: d.webHost.tenantId };
+    await ddb.send(new PutCommand({ TableName: T, Item: purge }));
+  }
+
   async function checkAllDomains() {
     let start: Record<string, unknown> | undefined;
     const counts = { checked: 0, released: 0, suspended: 0, restored: 0, failed: 0 };
@@ -320,14 +433,16 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
             counts.released++;
             continue;
           }
-          const next = await refreshDomain(d);
+          const refreshed = await refreshDomain(d);
+          // The web address is a side feature: its check failing must not stop the domain's own.
+          const next = await refreshWebHost(refreshed).catch(e => { console.error(JSON.stringify({ event: "web-host-check-failed", name: (e as Error).name, message: (e as Error).message?.slice(0, 300) })); return refreshed; });
           counts.checked++;
           if (d.status === "active" && next.status === "suspended") {
             counts.suspended++;
-            await noticeOwner(next, "Your domain stopped working with Mac Tidar Mail", `Mail for ${d.domain} has stopped working because its DNS records for Mac Tidar Mail (DKIM or MX) are missing or changed. Mail sent to it may bounce until they're fixed; it starts working again by itself once they are.`);
+            await noticeOwner(next, "Your domain stopped working with Mac Tidar Mail", `${d.domain} stopped working`, `Mail for ${d.domain} has stopped working because its DNS records for Mac Tidar Mail (DKIM or MX) are missing or changed. Mail sent to it may bounce until they're fixed; it starts working again by itself once they are.`);
           } else if (d.status === "suspended" && next.status === "active") {
             counts.restored++;
-            await noticeOwner(next, "Your domain is working again", `The DNS records for ${d.domain} are correct again, so its mail is working with Mac Tidar Mail.`);
+            await noticeOwner(next, "Your domain is working again", `${d.domain} is working again`, `The DNS records for ${d.domain} are correct again, so its mail is working with Mac Tidar Mail.`);
           }
         } catch (e) {
           counts.failed++;
@@ -343,6 +458,16 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
       for (const x of (page.Items ?? []) as PurgeItem[]) {
         try { await purgeMailbox(x); purged++; }
         catch (e) { counts.failed++; console.error(JSON.stringify({ event: "purge-failed", name: (e as Error).name })); }
+      }
+      start = page.LastEvaluatedKey;
+    } while (start);
+    // CloudFront tenants for web addresses that were turned off: deleted once disabling has deployed.
+    start = undefined;
+    do {
+      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :p", ExpressionAttributeValues: { ":p": "TENANTPURGES" }, ExclusiveStartKey: start }));
+      for (const x of (page.Items ?? []) as { pk: string; sk: string; tenantId: string }[]) {
+        try { if (webHosts && await webHosts.remove(x.tenantId)) await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk } })); }
+        catch (e) { counts.failed++; console.error(JSON.stringify({ event: "tenant-purge-failed", name: (e as Error).name })); }
       }
       start = page.LastEvaluatedKey;
     } while (start);
@@ -470,9 +595,14 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
   /** What the owner sees: status, checks and the records to add. Never the owner's sub. */
   const publicDomain = (d: DomainItem) => ({
     domain: d.domain, displayName: d.displayName, status: d.status, suspendedFor: d.suspendedFor ?? null, checks: { ...d.checks, ownership: true },
-    records: dnsRecords(d.domain, d.dkimTokens, config.region), createdAt: d.createdAt, checkedAt: d.checkedAt ?? null, verifiedAt: d.verifiedAt ?? null,
+    records: dnsRecords(d.domain, d.dkimTokens, config.region, webHosts?.routingEndpoint), createdAt: d.createdAt, checkedAt: d.checkedAt ?? null, verifiedAt: d.verifiedAt ?? null,
     expiresAt: d.status === "pending" ? pendingExpiry(d.createdAt).toISOString() : null,
     logoUrl: logoUrl(d.logoKey), ownAddress: ownsAddressOn(d.ownerAddress, d.domain) ? d.ownerAddress : null,
+    // mail.<domain>: offered once the domain is verified, when this deployment has web hosts.
+    web: webHosts && d.status !== "pending" ? {
+      host: d.webHost?.host ?? webHostName(d.domain), enabled: !!d.webHost, off: !!d.webOff, status: d.webHost?.status ?? null, dns: d.webHost?.dns ?? false, certificate: d.webHost?.certificate ?? null,
+      record: { purpose: "Web address", type: "CNAME", name: d.webHost?.host ?? webHostName(d.domain), host: "mail", value: webHosts.routingEndpoint },
+    } : null,
   });
   /** A claim looks like a pending domain, plus its own ownership record. Its logo is only previewed (signed URL). */
   const publicClaim = async (c: ClaimItem) => ({
@@ -812,9 +942,15 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
         try { await ddb.send(new PutCommand({ TableName: T, Item: claim, ConditionExpression: "attribute_not_exists(pk)" })); }
         catch (e) { if (e instanceof ConditionalCheckFailedException) throw new Conflict("You're already setting up that domain."); throw e; }
         console.log(JSON.stringify({ event: "domain-claimed", business }));
-        await notify(ownerAddress, `Finish connecting ${domain} to Mac Tidar Mail`, [`To finish connecting ${domain}, add these records where you manage its DNS (your domain registrar or DNS host):`, ``,
-          ...recordLines(claimRecords(claim)), ``, `"@" means ${domain} itself. We check every 15 minutes and email you here once it's verified. You have until ${pendingExpiry(now).toUTCString()}.`, ``,
-          `${openYourself}, then go to ${setupPage} to copy the records or choose Verify now.`]);
+        await notify(ownerAddress, `Finish connecting ${domain} to Mac Tidar Mail`, {
+          preview: `Add these DNS records to finish connecting ${domain}.`, title: `Finish connecting ${domain}`,
+          body: [`Add these records where you manage the DNS for **${domain}** (your domain registrar or DNS host). Keep any records you already have.`],
+          records: emailRecords(claimRecords(claim)),
+          after: [`"@" means ${domain} itself; some providers want that box left empty. SPF and DMARC are recommended; if ${domain} already has a record starting \`v=spf1\`, add \`include:amazonses.com\` to it instead of adding a second one.`,
+            ...(webHosts ? [`The **Web address** record is optional: it lets your team open their mail at **mail.${domain}**. Skip it if mail.${domain} is already used for something else.`] : []),
+            `We check every 15 minutes and email you here as soon as it's verified. You have until **${until(pendingExpiry(now).toISOString())}**.`,
+            `${openYourself}, then go to ${setupPage} to copy the records or choose Verify now.`],
+        }, { name: displayName });
         return json(201, await publicClaim(claim));
       }
 
@@ -827,7 +963,11 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
         // DNS and SES lookups cost money and time; one check every 10 seconds is plenty.
         if (checkedAt && Date.now() - Date.parse(checkedAt) < 10_000) return json(200, await publicEntry(e));
         try {
-          if ("domain" in e) return json(200, publicDomain(await refreshDomain(e.domain)));
+          if ("domain" in e) {
+            const d = await refreshDomain(e.domain);
+            // The optional web address must never break the domain's own check.
+            return json(200, publicDomain(await refreshWebHost(d).catch(err => { console.error(JSON.stringify({ event: "web-host-check-failed", name: (err as Error).name, message: (err as Error).message?.slice(0, 300) })); return d; })));
+          }
           const r = await refreshClaim(e.claim);
           if ("lost" in r) throw new NotFound();
           return json(200, "domain" in r ? publicDomain(r.domain) : await publicClaim(r.claim));
@@ -957,12 +1097,35 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
         return json(200, { deleted: true });
       }
 
+      // ── mail.<domain>: Mac Tidar Mail on the company's own web address ────────────────────
+      case "POST /v1/domains/{domain}/web": {
+        // The web address sets itself up from the checks; this just runs them now.
+        if (!webHosts) throw new NotFound();
+        const e = await ownedEntry(sub, p.domain);
+        if (!("domain" in e) || e.domain.status === "pending") throw new Conflict("Finish connecting this domain first.");
+        const d = await refreshWebHost(await refreshDomain(e.domain));
+        if (!d.webHost) throw new Conflict(`Add the CNAME record for mail.${d.domain} first; it's in your list of records.`);
+        return json(200, publicDomain(d));
+      }
+
+      case "DELETE /v1/domains/{domain}/web": {
+        if (!webHosts) throw new NotFound();
+        const e = await ownedEntry(sub, p.domain);
+        if (!("domain" in e) || !e.domain.webHost) throw new NotFound();
+        await retireWebHost(e.domain);
+        await ddb.send(new UpdateCommand({ TableName: T, Key: domainKey(e.domain.domain), UpdateExpression: "REMOVE webHost SET webOff = :t", ConditionExpression: "ownerSub = :s", ExpressionAttributeValues: { ":s": sub, ":t": true } }));
+        const rest: DomainItem = { ...e.domain, webOff: true };
+        delete rest.webHost;
+        return json(200, publicDomain(rest));
+      }
+
       case "DELETE /v1/domains/{domain}": {
         const e = await ownedEntry(sub, p.domain);
         if ("claim" in e) { await releaseClaim(e.claim, "cancelled"); return json(200, { deleted: true }); }
         const d = e.domain;
         if (ownsAddressOn(d.ownerAddress, d.domain)) throw new Conflict(`Your own address, ${d.ownerAddress}, is on this domain, so it can't be disconnected from here.`);
         if ((await listPeople(d.domain)).length > 0) throw new Conflict("Remove everyone on this domain first.");
+        await retireWebHost(d);
         await removeDomainIdentity(d.domain);
         await deleteBrandObject(d.logoKey);
         await ddb.send(new DeleteCommand({ TableName: T, Key: domainKey(d.domain), ConditionExpression: "ownerSub = :s", ExpressionAttributeValues: { ":s": sub } }));
@@ -1007,7 +1170,9 @@ export function createHandler({ ddb, s3, ses, config, account, users, dns, presi
       if (e instanceof BadRequest) return json(400, { error: e.message });
       if (e instanceof NotFound) return json(404, { error: "Not found" });
       if (e instanceof Conflict || e instanceof SendConflict) return json(409, { error: e.message });
-      console.error(JSON.stringify({ event: "api-error", route: event.routeKey, name: (e as Error).name }));
+      // AWS service errors carry a reason worth keeping (no personal data); our own errors don't reach here.
+      const aws = (e as { $metadata?: unknown }).$metadata !== undefined;
+      console.error(JSON.stringify({ event: "api-error", route: event.routeKey, name: (e as Error).name, ...(aws ? { message: (e as Error).message?.slice(0, 300) } : {}) }));
       return json(500, { error: "Something went wrong" });
     }
   };
@@ -1053,6 +1218,9 @@ export const handler = (event: Event | ScheduledTask) => {
   cached ??= ((cognito: CognitoIdentityProviderClient) => createHandler({
     account: username => poolAccount(cognito, env("MAIL_USER_POOL_ID"), username),
     users: poolUsers(cognito, env("MAIL_USER_POOL_ID")),
+    webHosts: process.env.WEB_DISTRIBUTION_ID ? cloudFrontWebHosts(new CloudFrontClient({ region: "us-east-1" }), {
+      distributionId: env("WEB_DISTRIBUTION_ID"), connectionGroupId: env("WEB_CONNECTION_GROUP_ID"), routingEndpoint: env("WEB_ROUTING_ENDPOINT").replace(/\.$/, ""),
+    }) : undefined,
     ddb: DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } }),
     s3: new S3Client({}),
     ses: new SESv2Client({}),
