@@ -4,7 +4,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { CognitoIdentityProviderClient } from "@aws-sdk/client-cognito-identity-provider";
-import { DeleteEmailIdentityCommand, GetEmailIdentityCommand, SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
+import { CreateEmailIdentityCommand, DeleteEmailIdentityCommand, GetEmailIdentityCommand, SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
 import { mockClient } from "aws-sdk-client-mock";
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, PreSignUpTriggerEvent } from "aws-lambda";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -229,8 +229,67 @@ describe("Business sign-up check (pre-sign-up trigger)", () => {
   it("refuses an address that's taken and a domain with too many sign-ups in progress", async () => {
     table({ "MAILBOX#ceo@zetca.pro|META": { status: "active" } });
     await expect(auth()(pre("ceo@zetca.pro"))).rejects.toThrow("taken");
-    table({}); ddb.on(QueryCommand).resolves({ Count: 25 });
+    const fresh = { createdAt: new Date().toISOString(), checks: NO_CLAIM_CHECKS };
+    table({});
+    ddb.on(QueryCommand).callsFake(i => i.IndexName === "gsi1" ? { Count: 0 } : { Items: Array.from({ length: 25 }, () => fresh) });
     await expect(auth()(pre("ceo@zetca.pro"))).rejects.toThrow("Too many");
+  });
+  it("doesn't let stale setups (no DNS progress after a day) block a new sign-up", async () => {
+    table({}); ddb.on(PutCommand).resolves({});
+    const stale = { createdAt: new Date(Date.now() - 2 * 86400_000).toISOString(), checks: NO_CLAIM_CHECKS };
+    ddb.on(QueryCommand).callsFake(i => i.IndexName === "gsi1" ? { Count: 0 } : { Items: Array.from({ length: 25 }, () => stale) });
+    await expect(auth()(pre("ceo@zetca.pro"))).resolves.toBeTruthy();
+    expect(ddb.commandCalls(PutCommand)[0]!.args[0].input.Item).toMatchObject({ email: "chi@gmail.com", gsi1pk: "SIGNUPEMAIL#chi@gmail.com", gsi2pk: "SIGNUPS" });
+  });
+  it("limits Business sign-ups in progress per backup email", async () => {
+    table({}); ddb.on(PutCommand).resolves({});
+    ddb.on(QueryCommand).callsFake(i => i.IndexName === "gsi1" ? { Count: 3 } : { Items: [] });
+    await expect(auth()(pre("ceo@zetca.pro"))).rejects.toThrow("already used for 3 business sign-ups");
+    expect(ddb.commandCalls(PutCommand)).toHaveLength(0);
+  });
+});
+
+describe("claim loopholes", () => {
+  it("a full domain makes way by displacing its oldest stale setup, never one with DNS progress", async () => {
+    const day = 86400_000, at = (ms: number) => new Date(Date.now() - ms).toISOString();
+    const others = Array.from({ length: 24 }, (_, i) => claim({ sk: `CLAIM#sub-${i}`, ownerSub: `sub-${i}`, ownerAddress: `p${i}@mactidar.com`, createdAt: at(2 * day), checks: { ...NO_CLAIM_CHECKS, mx: true } }));
+    const stale = claim({ sk: "CLAIM#sub-squat", ownerSub: "sub-squat", ownerAddress: "squat@zetca.pro", createdAt: at(2 * day) });
+    const items: Record<string, unknown> = Object.fromEntries([...others, stale].map(c => [`DOMAIN#zetca.pro|${c.sk}`, c]));
+    table(items);
+    ddb.on(QueryCommand).callsFake(i => i.IndexName === "gsi1" ? { Count: 0 } : { Items: Object.values(items) });
+    ddb.on(PutCommand).resolves({}); ddb.on(DeleteCommand).resolves({});
+    ses.on(CreateEmailIdentityCommand).rejects(Object.assign(new Error("exists"), { name: "AlreadyExistsException" }));
+    ses.on(GetEmailIdentityCommand).resolves({ DkimAttributes: { Tokens: TOKENS, Status: "PENDING" } });
+    const r = await call("POST /v1/domains", { body: { domain: "zetca.pro" } });
+    expect(r.status).toBe(201);
+    expect(ddb.commandCalls(DeleteCommand).map(c => c.args[0].input.Key)).toContainEqual({ pk: "DOMAIN#zetca.pro", sk: "CLAIM#sub-squat" });
+    expect(removed).toContain("squat@zetca.pro");
+    // All 25 have progress: nobody is displaced.
+    for (const k of Object.keys(items)) (items[k] as ClaimItem).checks = { ...NO_CLAIM_CHECKS, ownership: true };
+    ddb.resetHistory(); removed = [];
+    expect((await call("POST /v1/domains", { body: { domain: "zetca.pro" } })).status).toBe(409);
+    expect(removed).toEqual([]);
+  });
+  it("removes Business sign-ups that never set up their domain, keeps ones still setting up or now on a verified domain", async () => {
+    const old = new Date(Date.now() - 4 * 86400_000).toISOString();
+    const signups = [
+      { pk: "DOMAIN#gone.com", sk: "SIGNUP#ceo@gone.com", type: "signup", address: "ceo@gone.com", createdAt: old },
+      { pk: "DOMAIN#zetca.pro", sk: "SIGNUP#ceo@zetca.pro", type: "signup", address: "ceo@zetca.pro", createdAt: old },
+      { pk: "DOMAIN#team.com", sk: "SIGNUP#me@team.com", type: "signup", address: "me@team.com", createdAt: old },
+      { pk: "DOMAIN#new.com", sk: "SIGNUP#me@new.com", type: "signup", address: "me@new.com", createdAt: new Date().toISOString() },
+    ];
+    ddb.on(QueryCommand).callsFake(i => {
+      const v = i.ExpressionAttributeValues ?? {};
+      if (v[":s"] === "SIGNUPS") return { Items: signups };
+      if (v[":p"] === "DOMAIN#zetca.pro" && v[":c"] === "CLAIM#") return { Items: [claim()] };
+      return { Items: [] };
+    });
+    ddb.on(GetCommand).callsFake(i => ({ Item: i.Key.sk === "PERSON#me@team.com" ? { address: "me@team.com" } : undefined }));
+    ddb.on(DeleteCommand).resolves({});
+    const r = await api().checkAllDomains();
+    expect(r.abandoned).toBe(1);
+    expect(removed).toEqual(["ceo@gone.com"]);
+    expect(ddb.commandCalls(DeleteCommand).map(c => c.args[0].input.Key!.sk)).toEqual(["SIGNUP#ceo@gone.com", "SIGNUP#me@team.com"]);
   });
 });
 

@@ -186,7 +186,7 @@ describe("daily check", () => {
     ses.on(DeleteEmailIdentityCommand).resolves({}); ses.on(SendEmailCommand).resolves({});
     ses.on(GetEmailIdentityCommand).resolves({ DkimAttributes: { Status: "SUCCESS" } });
     zone = { ...goodZone, mx: {} };
-    expect(await api().checkAllDomains()).toEqual({ checked: 1, released: 1, suspended: 1, restored: 0, failed: 0, purged: 0 });
+    expect(await api().checkAllDomains()).toEqual({ checked: 1, released: 1, suspended: 1, restored: 0, failed: 0, purged: 0, abandoned: 0 });
     expect(ses.commandCalls(DeleteEmailIdentityCommand)[0]!.args[0].input.EmailIdentity).toBe("stale.com");
     expect(ddb.commandCalls(PutCommand)[0]!.args[0].input.Item).toMatchObject({ domain: "zetca.pro", status: "suspended", suspendedFor: "dns" });
     const mail = ses.commandCalls(SendEmailCommand)[0]!.args[0].input;
