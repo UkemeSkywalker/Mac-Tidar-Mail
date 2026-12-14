@@ -144,8 +144,10 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
   }
 
   /** The company an email is about: its name, and its logo (published, or still private while pending). */
-  type BrandSource = { name: string; logoKey?: string };
-  const brandOf = (x: DomainItem | ClaimItem): BrandSource => ({ name: x.displayName, logoKey: x.type === "domain" ? x.logoKey : x.pendingLogoKey });
+  /** The company an email is about, and its own live web address (a button may point there too). */
+  type BrandSource = { name: string; logoKey?: string; webHost?: string };
+  const brandOf = (x: DomainItem | ClaimItem): BrandSource => ({ name: x.displayName, logoKey: x.type === "domain" ? x.logoKey : x.pendingLogoKey,
+    webHost: x.type === "domain" && x.webHost?.status === "active" ? x.webHost.host : undefined });
 
   /** The logo bytes, attached to the email itself (so a pending domain's logo never needs a public URL). */
   async function logoAttachment(key: string | undefined): Promise<{ content: Buffer; contentType: string; ext: string } | null> {
@@ -168,7 +170,9 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     const logo = await logoAttachment(brand?.logoKey);
     const { html, text } = renderEmail(brand
       ? { name: brand.name, tagline: "on Mac Tidar Mail", logo: logo ? "cid:logo" : undefined }
-      : { name: "Mac Tidar Mail", tagline: "End-to-end encrypted email", logo: "cid:logo" }, content);
+      : { name: "Mac Tidar Mail", tagline: "End-to-end encrypted email", logo: "cid:logo" }, content,
+      // Buttons only ever go to our own address or the company's own verified one.
+      { linkHosts: [ourHost, ...(brand?.webHost ? [brand.webHost] : [])] });
     const attachments = brand
       ? (logo ? [{ filename: `logo.${logo.ext}`, content: logo.content, contentType: logo.contentType, cid: "logo", contentDisposition: "inline" as const }] : [])
       : [{ filename: "mactidar.png", content: Buffer.from(MAC_TIDAR_MARK_PNG, "base64"), contentType: "image/png", cid: "logo", contentDisposition: "inline" as const }];
@@ -178,12 +182,14 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       await ses.send(new SendEmailCommand({ FromEmailAddress: from, Destination: { ToAddresses: [acct.email] }, Content: { Raw: { Data: raw } } }));
     } catch (e) { console.error(JSON.stringify({ event: "notice-failed", name: (e as Error).name })); }
   }
-  const openYourself = `Open **mail.${config.signupDomain}** yourself and sign in`;
-  const setupPage = `**mail.${config.signupDomain}/business**`;
+  const ourHost = `mail.${config.signupDomain}`;
+  const appUrl = `https://${ourHost}/app/`, setupUrl = `https://${ourHost}/business/`;
+  const toSetup = { label: "Open the setup page", url: setupUrl };
 
   /** Tells a domain's owner (at their backup email) that it stopped or started working. */
   async function noticeOwner(d: DomainItem, subject: string, title: string, line: string) {
-    await notify(d.ownerAddress, subject, { preview: line, title, body: [line], facts: [["Domain", d.domain]], after: [`${openYourself}, then go to ${setupPage} to see which DNS records need fixing.`] }, brandOf(d));
+    await notify(d.ownerAddress, subject, { preview: line, title, body: [line], facts: [["Domain", d.domain]], button: toSetup,
+      after: ["The setup page shows which DNS records need fixing, with a Verify now button."] }, brandOf(d));
   }
 
   const PURPOSE_LABEL: Record<string, string> = { Ownership: "Ownership", DKIM: "DKIM", MX: "Mail delivery", SPF: "SPF", DMARC: "DMARC", "Web address": "Web address (optional)" };
@@ -284,10 +290,13 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     await removeOtherSignups(c.domain, c.ownerAddress);
     await notify(c.ownerAddress, `${c.domain} is live on Mac Tidar Mail`, {
       preview: `Mail for ${c.domain} now arrives in Mac Tidar Mail.`, title: `${c.domain} is live`,
-      body: [`Your DNS records are verified. Mail for **${c.domain}** now arrives in Mac Tidar Mail, end-to-end encrypted.`,
-        ownsAddressOn(c.ownerAddress, c.domain) ? `${openYourself} with your address to open your mailbox, then go to ${setupPage} to add your team.` : `${openYourself}, then go to ${setupPage} to add your team.`],
-      facts: ownsAddressOn(c.ownerAddress, c.domain) ? [["Your address", c.ownerAddress]] : [["Domain", c.domain]],
-      after: checks.web ? [`Your web address, **mail.${c.domain}**, is being set up now. We'll email you when it's ready, usually within 30 minutes.`] : [],
+      body: [`Your DNS records are verified. Mail for **${c.domain}** now arrives in Mac Tidar Mail, end-to-end encrypted.`],
+      ...(ownsAddressOn(c.ownerAddress, c.domain) ? { highlight: { label: "Your address", value: c.ownerAddress }, button: { label: "Open your mailbox", url: appUrl } } : { facts: [["Domain", c.domain]] as [string, string][], button: toSetup }),
+      steps: [
+        ...(ownsAddressOn(c.ownerAddress, c.domain) ? ["**Open your mailbox** and sign in with your address. You'll save a recovery file the first time; keep it safe."] : []),
+        "**Add your team** from the setup page: each person gets an invite with a temporary password.",
+        checks.web ? `**Your web address, mail.${c.domain},** is being set up. We'll email you when it's ready, usually within 30 minutes.` : `**Optional:** add the web address record to open mail at mail.${c.domain}.`,
+      ],
     }, { name: d.displayName, logoKey: d.logoKey });
     // The optional mail.<domain> record was added with the others: set up the web address now.
     return refreshWebHost(d).catch(e => { console.error(JSON.stringify({ event: "web-host-setup-failed", name: (e as Error).name, message: (e as Error).message?.slice(0, 300) })); return d; });
@@ -339,7 +348,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
               preview: `${c.domain} still isn't verified.`, title: `${c.domain} will be released tomorrow`,
               body: [`**${c.domain}** still isn't verified. If it isn't by **${until(pendingExpiry(c.createdAt).toISOString())}**, it's released${ownsAddressOn(c.ownerAddress, c.domain) ? " along with your sign-up" : ""}.`,
                 missing.length ? "These records still aren't there:" : "Your records are in place; Amazon is still confirming the DKIM records."],
-              records: missing, after: [`${openYourself}, then go to ${setupPage} for the exact records and a Verify now button.`],
+              records: missing, button: toSetup, after: ["The setup page has the exact records and a Verify now button."],
             }, brandOf(r.claim));
             await ddb.send(new UpdateCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub), UpdateExpression: "SET warnedAt = :t, remindedAt = if_not_exists(remindedAt, :t)", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": now } }));
             counts.reminded++;
@@ -347,7 +356,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
             await notify(c.ownerAddress, `${c.domain} is waiting for its DNS records`, {
               preview: `A few DNS records for ${c.domain} aren't there yet.`, title: `${c.domain} is waiting for its DNS records`,
               body: [missing.length ? `We check **${c.domain}** every 15 minutes, and these records aren't there yet:` : `Your records for **${c.domain}** are in place; Amazon is still confirming the DKIM records. We'll email you the moment it's verified.`],
-              records: missing, after: [`${openYourself}, then go to ${setupPage} for the exact records and a Verify now button.`],
+              records: missing, button: toSetup, after: ["The setup page has the exact records and a Verify now button."],
             }, brandOf(r.claim));
             await ddb.send(new UpdateCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub), UpdateExpression: "SET remindedAt = :t", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": now } }));
             counts.reminded++;
@@ -405,9 +414,11 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     if (d.webHost!.status !== "active" && webHost.status === "active") {
       await notify(d.ownerAddress, `${webHost.host} is ready`, {
         preview: `Your team can now sign in at ${webHost.host}.`, title: `${webHost.host} is ready`,
-        body: [`Mac Tidar Mail now opens at **${webHost.host}**, with your logo from the first screen. Everyone on ${d.domain} can sign in there; mail.mactidar.com keeps working too.`],
-        facts: [["Web address", webHost.host]],
-      }, brandOf(d));
+        body: [`Mac Tidar Mail now opens at your own address, with your logo from the first screen. Everyone on ${d.domain} can sign in there; mail.mactidar.com keeps working too.`],
+        highlight: { label: "Your web address", value: webHost.host },
+        button: { label: `Open ${webHost.host}`, url: `https://${webHost.host}/app/` },
+        steps: [`Sign in at **${webHost.host}** yourself to see it.`, "Tell your team they can bookmark it."],
+      }, { ...brandOf(d), webHost: webHost.host });
     }
     return { ...d, webHost };
   }
@@ -949,7 +960,8 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
           after: [`"@" means ${domain} itself; some providers want that box left empty. SPF and DMARC are recommended; if ${domain} already has a record starting \`v=spf1\`, add \`include:amazonses.com\` to it instead of adding a second one.`,
             ...(webHosts ? [`The **Web address** record is optional: it lets your team open their mail at **mail.${domain}**. Skip it if mail.${domain} is already used for something else.`] : []),
             `We check every 15 minutes and email you here as soon as it's verified. You have until **${until(pendingExpiry(now).toISOString())}**.`,
-            `${openYourself}, then go to ${setupPage} to copy the records or choose Verify now.`],
+            "The setup page has copy buttons for every record, and a Verify now button."],
+          button: toSetup,
         }, { name: displayName });
         return json(201, await publicClaim(claim));
       }

@@ -23,3 +23,9 @@ export async function sentEmail(input: { Content?: { Raw?: { Data?: Uint8Array }
   const m = await simpleParser(Buffer.from(input.Content!.Raw!.Data!));
   return { subject: m.subject ?? "", text: m.text ?? "", html: typeof m.html === "string" ? m.html : "", attachments: m.attachments };
 }
+
+/** Every link in an email (HTML hrefs and URLs in the text) goes only to one of `hosts`, over https. */
+export function linksOnlyTo(m: { text: string; html: string }, hosts: string[]): string[] {
+  const urls = [...m.html.matchAll(/href="([^"]+)"/g)].map(x => x[1]!).concat([...m.text.matchAll(/https?:\/\/\S+/g)].map(x => x[0]));
+  return urls.filter(u => { try { const p = new URL(u); return p.protocol !== "https:" || !hosts.includes(p.hostname); } catch { return true; } });
+}

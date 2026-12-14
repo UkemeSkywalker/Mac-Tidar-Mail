@@ -1,7 +1,10 @@
 // Branded emails: one layout for everything Mac Tidar Mail sends (domain setup notices, codes,
-// invites). Each email is HTML with a plain-text twin. There are never links in our emails, and
-// nothing in them is clickable: domain names and DNS values are wrapped so mail apps don't turn
-// them into links either, while still copying cleanly.
+// invites). Each email is HTML with a plain-text twin.
+//
+// Links: an email may carry one button, and only to an address we name in `linkHosts` (our own
+// mail.mactidar.com, or a company's own verified mail.<domain>); a button to anywhere else is
+// dropped. Nothing else is clickable: domain names and DNS values are wrapped so mail apps don't
+// turn them into links, while still copying cleanly. Emails with codes carry no button.
 
 /** Whose name and logo head the email. `logo` is a URL (a published logo) or "cid:logo" (attached). */
 export interface EmailBrand { name: string; logo?: string; /** Shown under the name, e.g. "on Mac Tidar Mail". */ tagline?: string }
@@ -20,6 +23,28 @@ export interface EmailContent {
   facts?: [string, string][];
   /** Shown after the records, in muted text. */
   after?: string[];
+  /** One address shown large, e.g. the new web address or the person's own address. */
+  highlight?: { label: string; value: string };
+  /** The one thing to do next. Shown only for an https URL on one of the allowed hosts. */
+  button?: { label: string; url: string };
+  /** A short numbered "what to do next" list. */
+  steps?: string[];
+}
+export interface RenderOptions {
+  /** Hosts a button may point at (exact match, https only). Empty: no button. */
+  linkHosts?: string[];
+}
+
+/** The footer every email carries: the promise that actually protects people from phishing. */
+export const FOOTER_TEXT = "Mac Tidar Mail will never ask for your password by email. Our links only ever go to mail.mactidar.com or your company's own mail address.";
+
+/** The button, if its URL is https and on an allowed host; anything else is dropped. */
+export function allowedButton(button: EmailContent["button"], linkHosts: string[] = []): EmailContent["button"] | undefined {
+  if (!button) return undefined;
+  try {
+    const u = new URL(button.url);
+    return u.protocol === "https:" && linkHosts.map(h => h.toLowerCase()).includes(u.hostname.toLowerCase()) ? button : undefined;
+  } catch { return undefined; }
 }
 
 const C = { canvas: "#f4f3ec", card: "#ffffff", line: "#e3e1d6", text: "#14211b", muted: "#5f6b64", brand: "#216b4d", mint: "#e8f6ee", code: "#f1f0e8" };
@@ -51,8 +76,9 @@ const linkless = (s: string) => {
 const stripMarks = (s: string) => s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
 
 function header(brand: EmailBrand): string {
+  // The logo keeps its own shape (a wide wordmark stays wide), up to 180px across.
   const logo = brand.logo
-    ? `<img src="${escapeHtml(brand.logo)}" alt="" width="44" height="44" style="display:block;width:44px;height:44px;border-radius:10px;object-fit:contain;background:#fff;border:1px solid ${C.line}">`
+    ? `<img src="${escapeHtml(brand.logo)}" alt="${escapeHtml(brand.name)}" height="44" style="display:block;height:44px;width:auto;max-width:180px;border-radius:8px">`
     : `<div style="width:44px;height:44px;border-radius:10px;background:${C.brand};color:#fff;font:600 20px/44px ${FONT};text-align:center">${escapeHtml(brand.name.slice(0, 1).toUpperCase())}</div>`;
   return `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
     <td style="padding-right:12px;vertical-align:middle">${logo}</td>
@@ -73,10 +99,18 @@ function recordsTable(records: EmailRecord[]): string {
 }
 
 /** Renders an email as HTML and plain text. */
-export function renderEmail(brand: EmailBrand, c: EmailContent): { html: string; text: string } {
+export function renderEmail(brand: EmailBrand, c: EmailContent, opts: RenderOptions = {}): { html: string; text: string } {
+  const button = allowedButton(c.button, opts.linkHosts);
   const p = (s: string, muted = false) => `<p style="margin:0 0 14px;font:${muted ? "13px/1.55" : "15px/1.6"} ${FONT};color:${muted ? C.muted : C.text}">${inline(s)}</p>`;
   const facts = c.facts?.length ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 16px;font-family:${FONT}">${c.facts.map(([k, v]) =>
     `<tr><td style="padding:3px 16px 3px 0;font-size:13px;color:${C.muted}">${escapeHtml(k)}</td><td style="padding:3px 0;font:600 14px ${FONT};color:${C.text}">${plain(v)}</td></tr>`).join("")}</table>` : "";
+  const highlight = c.highlight ? `<div style="margin:4px 0 18px;padding:14px 16px;background:${C.mint};border-radius:10px;font-family:${FONT}">
+      <div style="font-size:12px;letter-spacing:.3px;text-transform:uppercase;color:${C.muted}">${escapeHtml(c.highlight.label)}</div>
+      <div style="font:700 20px/1.35 ${FONT};color:${C.brand};word-break:break-all;margin-top:2px">${plain(c.highlight.value)}</div></div>` : "";
+  const btn = button ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:6px 0 20px"><tr><td style="border-radius:10px;background:${C.brand}">
+      <a href="${escapeHtml(button.url)}" target="_blank" rel="noopener" style="display:inline-block;padding:12px 22px;font:600 15px ${FONT};color:#ffffff;text-decoration:none;border-radius:10px">${escapeHtml(button.label)}</a></td></tr></table>` : "";
+  const steps = c.steps?.length ? `<div style="margin:4px 0 16px;font-family:${FONT}"><div style="font:600 14px ${FONT};color:${C.text};margin-bottom:6px">What to do next</div>
+      <ol style="margin:0;padding-left:20px;color:${C.text};font-size:14px;line-height:1.6">${c.steps.map(x => `<li style="margin:2px 0">${inline(x)}</li>`).join("")}</ol></div>` : "";
   const code = c.code ? `<div style="margin:4px 0 18px;padding:14px 18px;background:${C.mint};border-radius:10px;font:700 28px ${MONO};letter-spacing:6px;color:${C.brand};text-align:center">${escapeHtml(c.code)}</div>` : "";
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>${escapeHtml(c.title)}</title></head>
 <body style="margin:0;padding:0;background:${C.canvas}">
@@ -86,10 +120,10 @@ export function renderEmail(brand: EmailBrand, c: EmailContent): { html: string;
     <tr><td style="padding:0 4px 16px">${header(brand)}</td></tr>
     <tr><td style="background:${C.card};border:1px solid ${C.line};border-radius:14px;padding:28px 24px">
       <h1 style="margin:0 0 16px;font:700 21px/1.3 ${FONT};color:${C.text}">${inline(c.title)}</h1>
-      ${c.body.map(s => p(s)).join("")}${code}${facts}${c.records?.length ? recordsTable(c.records) : ""}${(c.after ?? []).map(s => p(s, true)).join("")}
+      ${c.body.map(s => p(s)).join("")}${highlight}${code}${facts}${btn}${steps}${c.records?.length ? recordsTable(c.records) : ""}${(c.after ?? []).map(s => p(s, true)).join("")}
     </td></tr>
     <tr><td style="padding:16px 8px 0;font:12px/1.6 ${FONT};color:${C.muted};text-align:center">
-      Sent by Mac Tidar Mail · end-to-end encrypted email.<br>We never put links in our emails: open ${plain("mail.mactidar.com")} yourself.
+      Sent by Mac Tidar Mail · end-to-end encrypted email.<br>${linkless(FOOTER_TEXT)}
     </td></tr>
   </table>
 </td></tr></table></body></html>`;
@@ -97,11 +131,14 @@ export function renderEmail(brand: EmailBrand, c: EmailContent): { html: string;
   const text = [
     brand.name, "", stripMarks(c.title), "",
     ...c.body.flatMap(s => [stripMarks(s), ""]),
+    ...(c.highlight ? [`${c.highlight.label}: ${c.highlight.value}`, ""] : []),
     ...(c.code ? [`    ${c.code}`, ""] : []),
     ...(c.facts ?? []).map(([k, v]) => `${k}: ${v}`), ...(c.facts?.length ? [""] : []),
+    ...(button ? [`${button.label}: ${button.url}`, ""] : []),
+    ...(c.steps?.length ? ["What to do next:", ...c.steps.map((x, i) => `${i + 1}. ${stripMarks(x)}`), ""] : []),
     ...(c.records ?? []).flatMap(r => [`${r.type}${r.label ? ` (${r.label})` : ""}`, `  Name:  ${r.host}`, `  Value: ${r.priority !== undefined ? `${r.priority} ` : ""}${r.value}`, ""]),
     ...(c.after ?? []).flatMap(s => [stripMarks(s), ""]),
-    "--", "Mac Tidar Mail · end-to-end encrypted email. We never put links in our emails: open mail.mactidar.com yourself.",
+    "--", `Mac Tidar Mail · end-to-end encrypted email. ${FOOTER_TEXT}`,
   ].join("\n");
   return { html, text };
 }

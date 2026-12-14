@@ -104,7 +104,9 @@ export function createHandler({ ddb, cognito, config, now = () => new Date() }: 
     // A logo only from our own CDN, with a key we generated (logos/<domain>/<hex>.<ext>).
     const logo = company && config.brandUrl && company.logoKey && /^logos\/[a-z0-9.-]+\/[0-9a-f]{24}\.(png|jpg|webp)$/.test(company.logoKey) ? `${config.brandUrl}/${company.logoKey}` : undefined;
     const brand: EmailBrand = company ? { name: company.displayName, tagline: "on Mac Tidar Mail", logo } : { name: "Mac Tidar Mail", tagline: "End-to-end encrypted email", logo: `https://mail.${config.signupDomain}/brand/mark-email.png` };
-    const signIn = `Open **mail.${config.signupDomain}** yourself to sign in.`;
+    // Where people sign in: the company's own web address once it's live, otherwise ours.
+    const ourHost = `mail.${config.signupDomain}`;
+    const signInHost = company?.webHost?.status === "active" ? company.webHost.host : ourHost;
     let subject: string, content: EmailContent;
     switch (event.triggerSource) {
       case "CustomMessage_AdminCreateUser": {
@@ -113,8 +115,9 @@ export function createHandler({ ddb, cognito, config, now = () => new Date() }: 
         content = {
           preview: `${name} has given you an email address on Mac Tidar Mail.`, title: `Your ${name} email is ready`,
           body: [`**${name}** has given you an email address on Mac Tidar Mail. Sign in within 3 days with this temporary password, then choose your own.`],
-          facts: [["Your address", usernameParameter ?? "{username}"]], code: codeParameter,
-          after: [`${signIn} Only you will know your new password: your mail is encrypted with a key made from it, so nobody else can read it, not ${name} and not Mac Tidar.`,
+          highlight: { label: "Your address", value: usernameParameter ?? "{username}" }, code: codeParameter,
+          button: { label: `Sign in at ${signInHost}`, url: `https://${signInHost}/app/` },
+          after: [`Only you will know your new password: your mail is encrypted with a key made from it, so nobody else can read it, not ${name} and not Mac Tidar.`,
             "This email is your backup address. It's only used to reset your password; you can't sign in with it. If you weren't expecting this, you can ignore it."],
         };
         break;
@@ -138,7 +141,8 @@ export function createHandler({ ddb, cognito, config, now = () => new Date() }: 
         return event; // other triggers keep the pool's own templates
     }
     event.response.emailSubject = subject;
-    event.response.emailMessage = renderEmail(brand, content).html;
+    // Only the invite carries a button; code emails don't (a code is all you need on the page you have open).
+    event.response.emailMessage = renderEmail(brand, content, { linkHosts: [ourHost, signInHost] }).html;
     return event;
   }
 

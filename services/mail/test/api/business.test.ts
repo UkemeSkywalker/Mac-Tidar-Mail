@@ -11,7 +11,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { createHandler, type UserAdmin } from "../../src/api/handler";
 import type { WebHosts } from "../../src/shared/webhost";
 import { createHandler as createAuth } from "../../src/auth/handler";
-import { sentEmail } from "../helpers";
+import { linksOnlyTo, sentEmail } from "../helpers";
 import { NO_CLAIM_CHECKS, type ClaimItem, type DomainItem, type PersonItem, type Resolver } from "../../src/shared/domains";
 
 const MX = "inbound-smtp.af-south-1.amazonaws.com";
@@ -153,7 +153,8 @@ describe("the 15-minute check", () => {
     const mails = await Promise.all(ses.commandCalls(SendEmailCommand).map(c => sentEmail(c.args[0].input)));
     const subjects = mails.map(m => m.subject);
     expect(subjects).toEqual(["zetca.pro was released", "late.com is waiting for its DNS records", "later.com will be released tomorrow"]);
-    for (const m of mails) { expect(m.text).not.toMatch(/https?:\/\//); expect(m.html).not.toMatch(/href=/); }
+    for (const m of mails) { expect(linksOnlyTo(m, ["mail.mactidar.com"])).toEqual([]); expect(m.text).toContain("will never ask for your password"); }
+    expect(mails.find(m => m.subject === "late.com is waiting for its DNS records")!.html).toContain('href="https://mail.mactidar.com/business/"');
   });
 });
 
