@@ -123,7 +123,7 @@ function useMailState(live: LiveSession) {
         if (cancelled) return;
         const ids = labelIds();
         synced.current = new Map(messages.map(m => [m.id, snapshot(m, ids)]));
-        setDb({ current: live.address, accounts: { [live.address]: { messages, labels: uiLabels(settings.labels), settings: { density: settings.density, signature: settings.signature, notifications: settings.notifications } } } });
+        setDb({ current: live.address, accounts: { [live.address]: { messages, labels: uiLabels(settings.labels), settings: { density: settings.density, signature: settings.signature, notifications: settings.notifications, trustedSenders: settings.trustedSenders ?? [] } } } });
       } catch {
         if (!cancelled) toast("Couldn't load your mail. Check your connection and reload.");
       } finally {

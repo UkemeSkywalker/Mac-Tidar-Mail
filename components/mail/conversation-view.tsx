@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Message, Person } from "./data";
-import { SafeHtml } from "./live/safe-html";
+import { SafeHtml, SafeText, type Exposure } from "./live/safe-html";
 import { isRiskyFile } from "./live/trust";
 import { useMail } from "./store";
 import { Avatar, fmtLongDate, newId, Icon, IconButton, LabelChip, MenuItem, Popover, snoozeOptions, UrgentChip } from "./ui";
@@ -11,8 +11,19 @@ import { Avatar, fmtLongDate, newId, Icon, IconButton, LabelChip, MenuItem, Popo
 const eml = (m: Message) => [`From: ${m.from.name} <${m.from.email}>`, `To: ${m.to.map(p => `${p.name} <${p.email}>`).join(", ")}`, `Date: ${new Date(m.date).toUTCString()}`, `Subject: ${m.subject}`, "Content-Type: text/plain; charset=utf-8", "", m.body].join("\r\n");
 
 function MessageCard({ m, me, onReply, onReplyAll }: { m: Message; me: string; onReply: () => void; onReplyAll: () => void }) {
-  const { compose, toggleStar, box, downloadAttachment } = useMail();
+  const { compose, toggleStar, box, downloadAttachment, updateSettings } = useMail();
   const [menu, setMenu] = useState(false);
+  // Links and remote images: on for mail we can vouch for, off (until shown) for everything else.
+  const sender = m.from.email.toLowerCase();
+  const trustedList = box.settings.trustedSenders ?? [];
+  const vouched = (!!m.e2e && m.signature !== "invalid") || m.folder === "sent" || sender === me.toLowerCase() || trustedList.includes(sender);
+  const [shown, setShown] = useState({ links: false, images: false });
+  const exposure: Exposure = {
+    links: vouched || shown.links, images: vouched || shown.images, sender,
+    showLinks: () => setShown(s => ({ ...s, links: true })), showImages: () => setShown(s => ({ ...s, images: true })),
+    // Not offered for spam or a sender whose display name was hidden as a lookalike.
+    alwaysForSender: !vouched && sender && !m.hiddenName && m.folder !== "spam" ? () => updateSettings({ trustedSenders: [...new Set([...trustedList, sender])] }) : undefined,
+  };
   const [raw, setRaw] = useState(false);
   const thread = box.messages.filter(x => x.thread === m.thread);
   const starred = thread.some(x => x.starred);
@@ -71,8 +82,8 @@ function MessageCard({ m, me, onReply, onReplyAll }: { m: Message; me: string; o
         {m.locked ? <p className="flex items-center gap-2 text-m-muted"><Icon name="lock" className="text-[18px]" />This message is encrypted to an older key. Recover your older keys (Settings → Accounts) to read it.</p>
           : m.bodyState === "loading" ? <p className="flex items-center gap-2 text-m-muted"><span className="w-3.5 h-3.5 rounded-full border-2 border-m-brand border-t-transparent animate-spin" />Decrypting…</p>
           : m.bodyState === "error" ? <p className="text-m-error">Couldn’t decrypt this message.</p>
-          : m.html ? <SafeHtml html={m.html} inlineImages={m.inlineUrls ?? {}} />
-          : m.body.split(/\n{2,}/).map((p, i) => <p key={i} className="whitespace-pre-line break-words">{p}</p>)}
+          : m.html ? <SafeHtml html={m.html} inlineImages={m.inlineUrls ?? {}} exposure={exposure} />
+          : <SafeText text={m.body} exposure={exposure} />}
       </div>
       {total > 0 && (
         <div className="p-space-lg bg-m-low/40 space-y-space-sm">

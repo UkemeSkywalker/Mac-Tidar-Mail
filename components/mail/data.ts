@@ -53,5 +53,7 @@ export type Message = {
   inlineUrls?: Record<string, string>;
 };
 
-export type Settings = { density: "comfortable" | "compact"; signature: string; notifications: boolean };
+export type Settings = { density: "comfortable" | "compact"; signature: string; notifications: boolean;
+  /** Senders whose links and images always show (lowercase addresses). */
+  trustedSenders?: string[] };
 export type Mailbox = { messages: Message[]; labels: Label[]; settings: Settings };

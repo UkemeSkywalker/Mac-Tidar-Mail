@@ -76,6 +76,15 @@ function SettingsDialog({ initial }: { initial?: string }) {
                 <option value="comfortable">Comfortable</option><option value="compact">Compact</option>
               </select>
             </Row>
+            <div className="py-3 space-y-2">
+              <b className="block t-headline-sm text-m-text">Links and images</b>
+              <p className="t-body-sm text-m-muted">Mail from outside Mac Tidar opens with its links and remote images turned off, in case it isn’t what it seems. Signed mail from other Mac Tidar addresses shows them. So does mail from these senders:</p>
+              {(s.trustedSenders ?? []).length === 0
+                ? <p className="t-body-sm text-m-muted italic">None yet. Choose “Always for this sender” on an email to add one.</p>
+                : <ul className="divide-y divide-m-line border border-m-line rounded-m-lg">{(s.trustedSenders ?? []).map(a => (
+                  <li key={a} className="flex items-center justify-between gap-2 px-3 py-2"><span className="t-body-md text-m-text break-all">{a}</span>
+                    <Btn onClick={() => updateSettings({ trustedSenders: (s.trustedSenders ?? []).filter(x => x !== a) })}>Remove</Btn></li>))}</ul>}
+            </div>
           </>}
           {tab === "Appearance" && <div className="grid sm:grid-cols-2 gap-2">
             {MAIL_SKINS.map(k => (
