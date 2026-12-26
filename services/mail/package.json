@@ -11,6 +11,7 @@
     "reserve": "tsx scripts/reserve-address.ts",
     "read-latest": "tsx scripts/read-latest.ts",
     "audit-plaintext": "tsx scripts/audit-plaintext.ts",
+    "mobile-vectors": "esbuild scripts/mobile-vectors.ts --bundle --platform=node --format=esm --outfile=dist/mobile-vectors.mjs --log-level=warning && node dist/mobile-vectors.mjs ../../mobile/testdata/web-vectors.json",
     "redrive": "tsx scripts/redrive-inbound.ts"
   },
   "dependencies": {
