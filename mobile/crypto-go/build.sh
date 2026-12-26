@@ -17,6 +17,14 @@ if [ "$what" != ios ]; then
   # 16 KB page alignment is required by Google Play on Android 15 and later.
   gomobile bind -target=android/arm64,android/amd64 -androidapi 28 -javapkg com.mactidar.mail \
     -trimpath -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" -o build/mailcrypto.aar .
+  # Gradle libraries can't use a loose .aar, so lay it out as a tiny local repository.
+  repo=build/m2/com/mactidar/mail/native/mailcrypto/1.0
+  mkdir -p "$repo"
+  cp build/mailcrypto.aar "$repo/mailcrypto-1.0.aar"
+  cat > "$repo/mailcrypto-1.0.pom" <<POM
+<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
+<groupId>com.mactidar.mail.native</groupId><artifactId>mailcrypto</artifactId><version>1.0</version><packaging>aar</packaging></project>
+POM
 fi
 if [ "$what" != android ]; then
   gomobile bind -target=ios,iossimulator -iosversion 17.0 -trimpath -ldflags="-s -w" -o build/Mailcrypto.xcframework .

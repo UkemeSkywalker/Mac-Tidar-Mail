@@ -1,0 +1,88 @@
+-- Everything here is inside the SQLCipher file. Decrypted mail is stored nowhere else on the phone.
+
+CREATE TABLE message (
+  id TEXT NOT NULL PRIMARY KEY,           -- the server's sort key
+  thread TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  category TEXT NOT NULL,
+  receivedAt TEXT NOT NULL,
+  isRead INTEGER NOT NULL,
+  starred INTEGER NOT NULL,
+  snoozedUntil TEXT,
+  labels TEXT NOT NULL,                   -- JSON array of label ids
+  item TEXT NOT NULL,                     -- the server's item, still encrypted, to retry with recovered keys
+  header TEXT,                            -- decrypted header JSON; NULL when no key opens it
+  signature TEXT NOT NULL
+);
+CREATE INDEX message_folder ON message(folder, receivedAt DESC);
+CREATE INDEX message_thread ON message(thread, receivedAt);
+
+CREATE TABLE body (
+  id TEXT NOT NULL PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  usedAt INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE search USING fts5(id UNINDEXED, sender, recipients, subject, content, tokenize = 'unicode61 remove_diacritics 2');
+
+CREATE TABLE draft (
+  id TEXT NOT NULL PRIMARY KEY,
+  content TEXT NOT NULL,
+  updatedAt TEXT NOT NULL,
+  dirty INTEGER NOT NULL
+);
+
+-- Changes made on this phone that the server hasn't accepted yet, sent in order.
+CREATE TABLE outbox (
+  seq INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  notBefore INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  error TEXT
+);
+
+CREATE TABLE setting (name TEXT NOT NULL PRIMARY KEY, content TEXT NOT NULL);
+
+putMessage: INSERT OR REPLACE INTO message VALUES ?;
+messagesIn: SELECT * FROM message WHERE folder = ? ORDER BY receivedAt DESC;
+allMessages: SELECT * FROM message ORDER BY receivedAt DESC;
+message: SELECT * FROM message WHERE id = ?;
+threadMessages: SELECT * FROM message WHERE thread = ? ORDER BY receivedAt;
+messageIds: SELECT id FROM message WHERE folder = ?;
+lockedMessages: SELECT * FROM message WHERE header IS NULL;
+setFolder: UPDATE message SET folder = ? WHERE id = ?;
+setRead: UPDATE message SET isRead = ? WHERE id = ?;
+setStarred: UPDATE message SET starred = ? WHERE id = ?;
+setSnoozed: UPDATE message SET snoozedUntil = ? WHERE id = ?;
+setLabels: UPDATE message SET labels = ? WHERE id = ?;
+deleteMessage: DELETE FROM message WHERE id = ?;
+
+putBody: INSERT OR REPLACE INTO body VALUES ?;
+body: SELECT * FROM body WHERE id = ?;
+touchBody: UPDATE body SET usedAt = ? WHERE id = ?;
+bodiesMissing: SELECT id FROM message WHERE receivedAt >= :since AND header IS NOT NULL AND id NOT IN (SELECT id FROM body) ORDER BY receivedAt DESC LIMIT :max;
+bodySize: SELECT COALESCE(SUM(length(CAST(content AS BLOB))), 0) FROM body;
+oldestBodies: SELECT id FROM body ORDER BY usedAt LIMIT ?;
+deleteBody: DELETE FROM body WHERE id = ?;
+
+index: INSERT INTO search(id, sender, recipients, subject, content) VALUES (?, ?, ?, ?, ?);
+unindex: DELETE FROM search WHERE id = ?;
+find: SELECT id FROM search WHERE search MATCH ? ORDER BY rank LIMIT 200;
+
+putDraft: INSERT OR REPLACE INTO draft VALUES ?;
+drafts: SELECT * FROM draft ORDER BY updatedAt DESC;
+draft: SELECT * FROM draft WHERE id = ?;
+deleteDraft: DELETE FROM draft WHERE id = ?;
+
+enqueue: INSERT INTO outbox(kind, payload, notBefore) VALUES (?, ?, ?);
+lastSeq: SELECT last_insert_rowid();
+queued: SELECT * FROM outbox ORDER BY seq;
+dequeue: DELETE FROM outbox WHERE seq = ?;
+failed: UPDATE outbox SET attempts = attempts + 1, error = :error, notBefore = :notBefore WHERE seq = :seq;
+retry: UPDATE outbox SET error = NULL, notBefore = 0 WHERE seq = ?;
+
+putSetting: INSERT OR REPLACE INTO setting VALUES (?, ?);
+setting: SELECT content FROM setting WHERE name = ?;
+deleteSetting: DELETE FROM setting WHERE name = ?;
