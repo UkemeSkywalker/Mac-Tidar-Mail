@@ -8,7 +8,7 @@ import { ConditionalCheckFailedException } from "@aws-sdk/client-dynamodb";
 import { DeleteCommand, GetCommand, PutCommand, UpdateCommand, type DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { threadId, threadRoot } from "../inbound/thread";
-import { folderGsi1, mailboxPk, META_SK, messageSk, sesPointerPk, threadGsi2, type MailboxMeta, type MessageItem } from "../shared/table";
+import { changeKeys, folderGsi1, mailboxPk, META_SK, messageSk, sesPointerPk, threadGsi2, type MailboxMeta, type MessageItem } from "../shared/table";
 import { notifyMailboxes } from "../shared/notify";
 import type { Cipher, SendRequest } from "./send-validate";
 import { BadRequest } from "./validate";
@@ -106,7 +106,7 @@ export async function sendMessage(deps: SendDeps, sender: MailboxMeta, req: Send
       ]);
       const tid = threadId(mailbox, root, id);
       const item: MessageItem = {
-        pk: mailboxPk(mailbox), sk: messageSk(at, id), gsi1pk: folderGsi1(mailbox, folder), gsi1sk: `${at}#${id}`, gsi2pk: threadGsi2(tid), gsi2sk: `${at}#${id}`,
+        pk: mailboxPk(mailbox), sk: messageSk(at, id), gsi1pk: folderGsi1(mailbox, folder), gsi1sk: `${at}#${id}`, gsi2pk: threadGsi2(tid), gsi2sk: `${at}#${id}`, ...changeKeys(mailbox, id),
         type: "message", id, mailbox, folder, kind: "message", category: "primary", receivedAt: at, threadId: tid,
         rfcMessageId, references, fromAddress: sender.address, toAddresses: req.to, ccAddresses: req.cc,
         size: c.body.byteLength + c.attachments.reduce((n, a) => n + a.byteLength, 0),

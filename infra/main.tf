@@ -85,7 +85,8 @@ module "api" {
   region                = var.region
   user_pool_id          = module.users.user_pool_id
   user_pool_arn         = module.users.user_pool_arn
-  client_id             = module.users.client_id
+  client_ids            = [module.users.client_id, module.users.mobile_client_id]
+  min_app_version       = var.min_app_version
   app_origins           = var.app_origins
   bucket_name           = module.storage.bucket_name
   bucket_arn            = module.storage.bucket_arn
@@ -134,7 +135,7 @@ module "push" {
   source            = "./modules/push"
   region            = var.region
   user_pool_id      = module.users.user_pool_id
-  client_id         = module.users.client_id
+  client_ids        = [module.users.client_id, module.users.mobile_client_id]
   table_name        = module.table.table_name
   table_arn         = module.table.table_arn
   data_key_arn      = module.kms.data_key_arn

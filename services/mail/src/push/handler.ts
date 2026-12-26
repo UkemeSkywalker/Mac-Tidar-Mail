@@ -50,7 +50,7 @@ export function createHandler({ ddb, table, verifySub }: PushDeps) {
 let cached: ReturnType<typeof createHandler> | undefined;
 export const handler = (event: ConnectEvent) => {
   if (!cached) {
-    const verifier = CognitoJwtVerifier.create({ userPoolId: process.env.COGNITO_USER_POOL_ID!, clientId: process.env.COGNITO_CLIENT_ID!, tokenUse: "access" });
+    const verifier = CognitoJwtVerifier.create({ userPoolId: process.env.COGNITO_USER_POOL_ID!, clientId: process.env.COGNITO_CLIENT_ID!.split(","), tokenUse: "access" });
     cached = createHandler({
       ddb: DynamoDBDocumentClient.from(new DynamoDBClient({})),
       table: process.env.MAIL_TABLE!,
