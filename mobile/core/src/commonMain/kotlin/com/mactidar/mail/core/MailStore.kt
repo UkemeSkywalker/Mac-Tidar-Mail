@@ -539,7 +539,7 @@ class MailStore internal constructor(
         val all = _state.value.messages
         val sent = all.filter { it.folder == Folders.SENT }.flatMap { it.to + it.cc }
         val names = all.associate { it.from.email to it.from.name }
-        return (sent + all.filter { it.folder != Folders.SPAM && it.hiddenName == null }.map { it.from }).filter { it.email != address }
+        return (sent + all.filter { it.folder != Folders.SPAM && it.hiddenName == null && it.category == "primary" }.map { it.from }).filter { it.email != address }
             .groupBy { it.email }.entries.sortedByDescending { it.value.size }.map { (email, list) -> Person(names[email] ?: list.first().name, email) }
     }
 

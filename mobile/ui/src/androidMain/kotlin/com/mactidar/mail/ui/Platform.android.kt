@@ -228,8 +228,14 @@ internal actual fun TextArea(value: String, onChange: (String) -> Unit, label: S
     val requester = remember { FocusRequester() }
     // Starts with the cursor at the top, above the signature.
     var field by remember { mutableStateOf(TextFieldValue(value, TextRange(0))) }
+    var first by remember { mutableStateOf(true) }
     val shown = if (field.text == value) field else TextFieldValue(value, TextRange(value.length))
     LaunchedEffect(Unit) { if (focus) { delay(300); runCatching { requester.requestFocus() } } }
-    BasicTextField(shown, { field = it; if (it.text != value) onChange(it.text) }, modifier.verticalScroll(rememberScrollState()).focusRequester(requester).semantics { contentDescription = label },
+    BasicTextField(shown, {
+        // With nothing written yet, a first tap anywhere starts above the signature.
+        val below = first && it.text == value && value.startsWith('\n')
+        first = false; field = if (below) it.copy(selection = TextRange(0)) else it
+        if (it.text != value) onChange(it.text)
+    }, modifier.verticalScroll(rememberScrollState()).focusRequester(requester).semantics { contentDescription = label },
         textStyle = style, cursorBrush = SolidColor(cursor), keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences))
 }

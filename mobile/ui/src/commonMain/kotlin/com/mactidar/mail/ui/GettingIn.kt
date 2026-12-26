@@ -648,20 +648,23 @@ internal fun AllSet(name: String, address: String, onDone: () -> Unit) = DarkPag
 }
 
 @Composable
-internal fun LockedScreen(client: MailClient, stage: Stage.Locked) {
+internal fun LockedScreen(core: MailCore, client: MailClient, stage: Stage.Locked) {
     val work = rememberWork()
+    val sample = core.sample != null
     var typing by remember { mutableStateOf(!stage.biometric) }
-    var password by remember { mutableStateOf("") }
+    // Nobody knows the made-up mailbox's password, so it's filled in.
+    var password by remember { mutableStateOf(if (sample) SampleServer.PASSWORD else "") }
     var menu by remember { mutableStateOf(false) }
     fun biometrics() = work.run { if (!client.unlockWithBiometrics()) typing = true }
     fun open() = work.run { client.unlock(password) }
     LaunchedEffect(Unit) { if (stage.biometric) { delay(350); biometrics() } }
     val name = unlockName(client)
+    val field = if (colors.dark) colors else palettes[0]
     Box {
         DarkPage(true, bottom = {
             if (typing) {
-                CompositionPalette(palettes[0]) {
-                    Box(Modifier.background(palettes[0].surface, RoundedCornerShape(22.dp)).padding(16.dp)) {
+                CompositionPalette(field) {
+                    Box(Modifier.background(field.surface, RoundedCornerShape(22.dp)).padding(16.dp)) {
                         Field(password, { password = it; work.problem = null }, "Password", secret = true, last = true, problem = work.problem, enabled = !work.busy, onDone = { open() })
                     }
                 }
@@ -683,6 +686,6 @@ internal fun LockedScreen(client: MailClient, stage: Stage.Locked) {
             }
             Spacer(Modifier.height(12.dp))
         }
-        Ask(menu, "Sign out on this phone?", "Do this to use another address or to reset a forgotten password. Mail saved here is removed. It stays safe in your account.", "Sign out", "Keep me here", busy = work.busy, onClose = { menu = false }) { work.run { client.signOut() } }
+        Ask(menu, "Sign out on this phone?", "Do this to use another address or to reset a forgotten password. Mail saved here is removed. It stays safe in your account.", "Sign out", "Keep me here", busy = work.busy, onClose = { menu = false }) { work.run { if (sample) core.closeSample() else client.signOut() } }
     }
 }

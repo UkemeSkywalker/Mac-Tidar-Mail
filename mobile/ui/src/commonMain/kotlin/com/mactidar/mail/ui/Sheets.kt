@@ -61,9 +61,11 @@ internal fun LabelSheets(open: Boolean, threads: List<String>, home: Home, state
     val inThreads = state.messages.filter { it.thread in threads }
     Sheet(open, "Label as", onClose, action = { Button("Done", Look.Plain, height = 40, onClick = onClose) }) {
         state.labels.forEach { l ->
-            val on = inThreads.any { l.id in it.labels }
+            val having = inThreads.filter { l.id in it.labels }.map { it.thread }.toSet().size
+            val on = having > 0 && having == inThreads.map { it.thread }.toSet().size
             Row(Modifier.fillMaxWidth().heightIn(min = 50.dp).tap(role = androidx.compose.ui.semantics.Role.Checkbox) { home.store.setLabel(threads, l.id, !on) }.padding(horizontal = 24.dp), Arrangement.spacedBy(20.dp), Alignment.CenterVertically) {
                 ToneDot(l.tone); Text(l.name, 16, 22, modifier = Modifier.weight(1f))
+                if (having > 0 && !on) Text("Some", 13.5, 20, color = colors.muted)
                 Icon(if (on) "check_box" else "check_box_outline_blank", 23, if (on) colors.primary else colors.outline, if (on) "On" else "Off")
             }
         }

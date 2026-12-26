@@ -246,7 +246,10 @@ private fun People(name: String, list: List<Person>, typing: String, onType: (St
 @Composable
 private fun Suggestions(query: String, people: List<Person>, keys: MutableMap<String, Boolean>, store: MailStore, modifier: Modifier, onPick: (String) -> Unit) = Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
     val q = query.trim()
-    val found = people.filter { it.name.contains(q, true) || it.email.contains(q, true) }.take(6)
+    val found = remember(q, people) {
+        fun rank(p: Person) = if (p.name.split(' ').any { it.startsWith(q, true) } || p.email.startsWith(q, true)) 0 else if (p.name.contains(q, true) || p.email.substringBefore('@').contains(q, true)) 1 else 2
+        people.filter { rank(it) < 2 }.sortedBy(::rank).take(5)
+    }
     LaunchedEffect(found) { found.forEach { p -> if (p.email !in keys) store.hasKey(p.email)?.let { keys[p.email] = it } } }
     if (found.isNotEmpty()) Text("People you’ve emailed", 13.5, 18, 500, colors.muted, modifier = Modifier.padding(20.dp, 16.dp, 20.dp, 6.dp))
     found.forEach { p ->

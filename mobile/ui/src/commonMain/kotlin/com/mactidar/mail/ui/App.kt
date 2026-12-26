@@ -113,7 +113,7 @@ fun MailRoot(core: MailCore) {
                     is Stage.SaveRecovery -> SaveRecovery(client, now)
                     is Stage.PasswordChanged -> PasswordChanged(client, now.address)
                     is Stage.CompanySetup -> CompanyOnWeb(onBack = null, address = now.address, client = client)
-                    is Stage.Locked -> LockedScreen(client, now)
+                    is Stage.Locked -> LockedScreen(core, client, now)
                     is Stage.Open -> OpenMailbox(core, client, now)
                 }
             }

@@ -1,7 +1,6 @@
 package com.mactidar.mail.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,6 +13,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.animation.core.animate
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
@@ -55,7 +56,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -319,29 +319,30 @@ internal fun MailRow(row: ThreadRow, state: MailState, me: String, chosen: Boole
 
 @Composable
 private fun SwipeRow(home: Home, row: ThreadRow, state: MailState, right: String, left: String, picking: Boolean, act: (String, List<String>) -> Unit) {
-    val x = remember(row.thread) { Animatable(0f) }
-    val scope = rememberCoroutineScope()
+    // Set directly while the finger moves: queued updates could land after the finger lifts and cancel the action.
+    var x by remember(row.thread) { mutableFloatStateOf(0f) }
+    suspend fun slide(to: Float, ms: Int) = animate(x, to, animationSpec = tween(ms)) { v, _ -> x = v }
     val chosen = row.thread in home.chosen
     fun toggle() { if (chosen) home.chosen -= row.thread else home.chosen += row.thread }
     BoxWithConstraints(Modifier.fillMaxWidth().clip(RoundedCornerShape(0.dp))) {
         val wide = constraints.maxWidth.toFloat()
-        val side = if (x.value > 0) right else left
-        if (abs(x.value) > 1f) {
+        val side = if (x > 0) right else left
+        if (abs(x) > 1f) {
             val kind = swipeKinds.first { it.id == side }; val (bg, ink) = swipeColors(side)
-            Box(Modifier.matchParentSize().background(bg), if (x.value > 0) Alignment.CenterStart else Alignment.CenterEnd) {
+            Box(Modifier.matchParentSize().background(bg), if (x > 0) Alignment.CenterStart else Alignment.CenterEnd) {
                 Column(Modifier.width(96.dp), Arrangement.spacedBy(4.dp), Alignment.CenterHorizontally) { Icon(kind.icon, 24, ink); Text(if (side == "read") (if (row.unread) "Read" else "Unread") else kind.name, 13, 18, 600, ink) }
             }
         }
-        val moved = abs(x.value) > 1f
-        Box(Modifier.offset { IntOffset(x.value.toInt(), 0) }.then(if (moved) Modifier.shadow(6.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp)) else Modifier).draggable(rememberDraggableState { d ->
-            val next = x.value + d
-            if ((next > 0 && right != "none") || (next < 0 && left != "none")) scope.launch { x.snapTo(next) }
+        val moved = abs(x) > 1f
+        Box(Modifier.offset { IntOffset(x.toInt(), 0) }.then(if (moved) Modifier.shadow(6.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp)) else Modifier).draggable(rememberDraggableState { d ->
+            val next = x + d
+            if ((next > 0 && right != "none") || (next < 0 && left != "none")) x = next
         }, Orientation.Horizontal, enabled = !picking, onDragStopped = { speed ->
-            val go = abs(x.value) > wide * .3f || (abs(speed) > 1800 && abs(x.value) > wide * .1f && speed * x.value > 0)
-            val id = if (x.value > 0) right else left
-            if (!go || id == "none") { x.animateTo(0f, tween(180)); return@draggable }
-            if (id in setOf("archive", "trash")) { x.animateTo(if (x.value > 0) wide else -wide, tween(160)); act(id, listOf(row.thread)); delay(250); x.snapTo(0f) }
-            else { act(id, listOf(row.thread)); x.animateTo(0f, tween(180)) }
+            val go = abs(x) > wide * .3f || (abs(speed) > 1800 && abs(x) > wide * .1f && speed * x > 0)
+            val id = if (x > 0) right else left
+            if (!go || id == "none") { slide(0f, 180); return@draggable }
+            if (id in setOf("archive", "trash")) { slide(if (x > 0) wide else -wide, 160); act(id, listOf(row.thread)); delay(250); x = 0f }
+            else { act(id, listOf(row.thread)); slide(0f, 180) }
         })) {
             val trash = home.folder == Folders.TRASH
             MailRow(row, state, home.store.address, chosen, state.settings.density == "compact", onStar = { if (trash) home.store.move(listOf(row.thread), Folders.INBOX) else home.store.toggleStar(row.thread) }, starIcon = if (trash) "restore_from_trash" else null,

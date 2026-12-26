@@ -205,7 +205,14 @@ internal actual fun PdfView(bytes: ByteArray, modifier: Modifier, onPages: (Int)
 }
 
 private class Typing(var onChange: (String) -> Unit) : NSObject(), UITextViewDelegateProtocol {
+    private var first = true
     override fun textViewDidChange(textView: UITextView) = onChange(textView.text)
+    // With nothing written yet, a first tap anywhere starts above the signature.
+    override fun textViewDidChangeSelection(textView: UITextView) {
+        if (!first || !textView.isFirstResponder()) return
+        first = false
+        if (textView.text.startsWith("\n")) textView.beginningOfDocument.let { textView.selectedTextRange = textView.textRangeFromPosition(it, it) }
+    }
 }
 
 @Composable
