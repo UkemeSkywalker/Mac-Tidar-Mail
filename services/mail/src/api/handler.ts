@@ -17,10 +17,10 @@ import { CloudFrontClient } from "@aws-sdk/client-cloudfront";
 import { cloudFrontWebHosts, webHostName, type WebHost, type WebHosts } from "../shared/webhost";
 import { randomBytes } from "node:crypto";
 import { AdminCreateUserCommand, AdminDeleteUserCommand, AdminGetUserCommand, CognitoIdentityProviderClient } from "@aws-sdk/client-cognito-identity-provider";
-import { draftSk, folderGsi1, mailboxPk, META_SK, ownerGsi1, SETTINGS_SK, type DraftItem, type Folder, type MailboxMeta, type MessageItem, type SettingsItem } from "../shared/table";
+import { changeKeys, changesGsi3, DELETED_DAYS, deletedSk, type DeletedItem, draftSk, folderGsi1, mailboxPk, META_SK, ownerGsi1, SETTINGS_SK, type DraftItem, type Folder, type MailboxMeta, type MessageItem, type SettingsItem } from "../shared/table";
 import { Conflict as SendConflict, sendMessage } from "./send";
 import { validateSend } from "./send-validate";
-import { displayNameOf, NEW_MAILBOX_DAILY_LIMIT, parseAddress, parseBackupEmail, parseLocalPart, parseName, reservationKey, type Reservation } from "../shared/accounts";
+import { retiredAddress, displayNameOf, NEW_MAILBOX_DAILY_LIMIT, parseAddress, parseBackupEmail, parseLocalPart, parseName, reservationKey, type Reservation } from "../shared/accounts";
 import { ALL_CLAIMS, ALL_DOMAINS, ALL_SIGNUPS, isDisplaceable, OPTIONAL_CHECKS, signupKey, ALL_PURGES, CLAIM_PREFIX, checkDns, checkOwnership, claimKey, DOMAIN_DAILY_RECIPIENT_LIMIT, dnsRecords, domainDirectory, domainKey, domainsGsi1, evaluate, isReady, LOGO_TYPES, logoPrefix, MAX_CLAIMS_PER_DOMAIN, MAX_DOMAINS_PER_ACCOUNT, MAX_LOGO_BYTES, MAX_PEOPLE_PER_DOMAIN, NO_CLAIM_CHECKS, ownershipRecord, ownsAddressOn, parseDisplayName, parseDomain, pendingExpiry, PERSON_PREFIX, personKey, purgeKey, REMIND_AFTER_MS, SIGNUP_PREFIX, uploadPrefix, WARN_AFTER_MS, type ClaimChecks, type ClaimItem, type DnsRecord, type DomainItem, type PersonItem, type PurgeItem, type Resolver, type SignupItem } from "../shared/domains";
 import { BadRequest, FOLDERS, validateKeyState, validatePatch, validateSettings, validateSks } from "./validate";
 
@@ -33,12 +33,14 @@ const TAB_SESSION_S = 12 * 3600;
 const SESSION_SK = "KEY";
 const sessionPk = (id: string) => `SESSION#${id}`;
 const sessionsGsi1 = (sub: string) => `SESSIONS#${sub}`;
-interface SessionItem { pk: string; sk: string; gsi1pk: string; gsi1sk: string; ownerSub: string; clientKey: string; persistent: boolean; ttlSeconds: number; createdAt: string; expiresAt: number }
+interface SessionItem { pk: string; sk: string; gsi1pk: string; gsi1sk: string; ownerSub: string; clientKey: string; persistent: boolean; /** Shown under "Your devices". */ name?: string; ttlSeconds: number; createdAt: string; expiresAt: number }
 
 export interface ApiConfig {
   table: string; bucket: string; configurationSet: string; localDomains: string[]; region: string; signupDomain: string;
   /** Company logos: uploads land privately here; verified domains' logos are served from `brandUrl` (CloudFront). */
   brandBucket?: string; brandUrl?: string;
+  /** The oldest phone app version that may be used, like "1.2". */
+  minAppVersion?: string;
 }
 /** The parts of a Mail account the API needs (read from the user pool). */
 export interface AccountInfo { sub: string; email: string; emailVerified: boolean; givenName: string; familyName: string }
@@ -69,6 +71,19 @@ type Result = APIGatewayProxyStructuredResultV2;
 
 class NotFound extends Error {}
 class Conflict extends Error {}
+class SignInAgain extends Error {}
+/** Deleting an account needs a sign-in this recent, so an unlocked phone or a stolen token isn't enough. */
+const FRESH_SIGN_IN_S = 10 * 60;
+/** Changes are read from an index that can lag a little, so each answer starts a minute before the last. */
+const CHANGES_OVERLAP_MS = 60_000;
+
+/** A device name for "Your devices": what the app sent, or the browser and system from its user agent. */
+function deviceName(raw: unknown, userAgent = ""): string {
+  if (typeof raw === "string") { const n = raw.replace(/[\p{C}<>]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 60); if (n) return n; }
+  const browser = /Edg\//.test(userAgent) ? "Edge" : /OPR\//.test(userAgent) ? "Opera" : /Firefox\/|FxiOS/.test(userAgent) ? "Firefox" : /Chrome\/|CriOS/.test(userAgent) ? "Chrome" : /Safari\//.test(userAgent) ? "Safari" : "A browser";
+  const system = /iPhone/.test(userAgent) ? "iPhone" : /iPad/.test(userAgent) ? "iPad" : /Android/.test(userAgent) ? "Android" : /Mac OS X/.test(userAgent) ? "Mac" : /Windows/.test(userAgent) ? "Windows" : /Linux/.test(userAgent) ? "Linux" : "";
+  return system ? `${browser} on ${system}` : browser;
+}
 
 const json = (statusCode: number, body: unknown): Result => ({
   statusCode,
@@ -535,6 +550,26 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
 
   const publicPerson = (x: PersonItem, d?: DomainItem) => ({ address: x.address, givenName: x.givenName, familyName: x.familyName, backupEmail: x.backupEmail, status: x.status, createdAt: x.createdAt, activatedAt: x.activatedAt ?? null, owner: x.address === d?.ownerAddress });
 
+  /** Stops a mailbox working now and queues its stored mail for the daily task to delete. */
+  async function closeMailbox(meta: MailboxMeta, address: string) {
+    const purge: PurgeItem = { ...purgeKey(address), address, ownerSub: meta.ownerSub, createdAt: new Date().toISOString(), gsi2pk: ALL_PURGES, gsi2sk: address };
+    await ddb.send(new PutCommand({ TableName: T, Item: purge }));
+    await ddb.send(new UpdateCommand({ TableName: T, Key: { pk: meta.pk, sk: META_SK }, UpdateExpression: "SET #s = :d", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":d": "deleted" } }));
+  }
+
+  async function endSessions(sub: string): Promise<number> {
+    let deleted = 0, start: Record<string, unknown> | undefined;
+    do {
+      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :o", ExpressionAttributeValues: { ":o": sessionsGsi1(sub) }, ExclusiveStartKey: start }));
+      for (const it of (page.Items ?? []) as SessionItem[]) {
+        await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: it.pk, sk: SESSION_SK } }));
+        deleted++;
+      }
+      start = page.LastEvaluatedKey;
+    } while (start);
+    return deleted;
+  }
+
   /**
    * Removes a person: their sign-in goes now and their mailbox stops working now; the stored
    * (still encrypted) mail is deleted by the daily task, so a big mailbox can't time this out.
@@ -542,11 +577,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
   async function removePerson(person: PersonItem) {
     const { Item } = await ddb.send(new GetCommand({ TableName: T, Key: { pk: mailboxPk(person.address), sk: META_SK } }));
     const meta = Item as MailboxMeta | undefined;
-    if (meta) {
-      const purge: PurgeItem = { ...purgeKey(person.address), address: person.address, ownerSub: meta.ownerSub, createdAt: new Date().toISOString(), gsi2pk: ALL_PURGES, gsi2sk: person.address };
-      await ddb.send(new PutCommand({ TableName: T, Item: purge }));
-      await ddb.send(new UpdateCommand({ TableName: T, Key: { pk: meta.pk, sk: META_SK }, UpdateExpression: "SET #s = :d", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":d": "deleted" } }));
-    }
+    if (meta) await closeMailbox(meta, person.address);
     await users!.remove(person.address);
     await ddb.send(new DeleteCommand({ TableName: T, Key: personKey(person.domain, person.address) }));
   }
@@ -783,6 +814,26 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         return json(200, { messages, cursor: encodeCursor(res.LastEvaluatedKey) });
       }
 
+      case "GET /v1/mailboxes/{address}/messages/changes": {
+        // Everything new, changed or deleted since the caller last asked, oldest first.
+        const meta = await ownedMailbox(sub, p.address);
+        const since = q.since ?? "";
+        const from = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z(?:#[\w.-]{1,200})?$/.test(since) ? Date.parse(since.split("#")[0]!) : NaN;
+        if (Number.isNaN(from)) throw new BadRequest("since must be a time");
+        const started = Date.now();
+        // Older deletions are forgotten: 404 tells the app to download its lists again.
+        if (from < started - (DELETED_DAYS - 1) * 86400_000) throw new NotFound();
+        const res = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi3", KeyConditionExpression: "gsi3pk = :c AND gsi3sk > :s",
+          ExpressionAttributeValues: { ":c": changesGsi3(meta.address), ":s": since }, Limit: 200 }));
+        const items = ((res.Items ?? []) as (MessageItem | DeletedItem)[]).filter(m => m.pk === meta.pk);
+        const more = !!res.LastEvaluatedKey;
+        return json(200, {
+          messages: items.filter((m): m is MessageItem => m.type === "message").map(publicMessage),
+          deleted: items.filter((m): m is DeletedItem => m.type === "deleted").map(m => m.msgSk),
+          next: more ? res.LastEvaluatedKey!.gsi3sk : new Date(started - CHANGES_OVERLAP_MS).toISOString(), more,
+        });
+      }
+
       case "GET /v1/mailboxes/{address}/content": {
         const meta = await ownedMailbox(sub, p.address);
         if (!q.sk) throw new BadRequest("sk required");
@@ -801,6 +852,8 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         const { sks, set } = validatePatch(parseBody(event));
         const names: Record<string, string> = {}, values: Record<string, unknown> = {}, parts: string[] = [];
         for (const [k, v] of Object.entries(set)) { names[`#${k}`] = k; values[`:${k}`] = v; parts.push(`#${k} = :${k}`); }
+        parts.push("gsi3pk = :cp", "gsi3sk = :cs");
+        const at = new Date();
         if (set.folder) { names["#g"] = "gsi1pk"; values[":g"] = folderGsi1(meta.address, set.folder); parts.push("#g = :g"); }
         let updated = 0;
         for (const sk of sks) {
@@ -808,7 +861,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
             await ddb.send(new UpdateCommand({
               TableName: T, Key: { pk: meta.pk, sk }, UpdateExpression: `SET ${parts.join(", ")}`,
               ConditionExpression: "attribute_exists(pk) AND #type = :msg",
-              ExpressionAttributeNames: { ...names, "#type": "type" }, ExpressionAttributeValues: { ...values, ":msg": "message" },
+              ExpressionAttributeNames: { ...names, "#type": "type" }, ExpressionAttributeValues: { ...values, ":msg": "message", ":cp": changesGsi3(meta.address), ":cs": changeKeys(meta.address, sk.split("#").pop()!, at).gsi3sk },
             }));
             updated++;
           } catch (e) { if (!(e instanceof ConditionalCheckFailedException)) throw e; }
@@ -827,6 +880,9 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
             const objects = [...Versions, ...DeleteMarkers].filter(v => v.Key === prefix).map(v => ({ Key: v.Key!, VersionId: v.VersionId }));
             if (objects.length) await s3.send(new DeleteObjectsCommand({ Bucket: config.bucket, Delete: { Objects: objects, Quiet: true } }));
           }
+          // The marker first: if this stops halfway, other devices still learn the message is gone.
+          const marker: DeletedItem = { pk: meta.pk, sk: deletedSk(m.sk), type: "deleted", msgSk: m.sk, ...changeKeys(meta.address, m.id), expiresAt: Math.floor(Date.now() / 1000) + DELETED_DAYS * 86400 };
+          await ddb.send(new PutCommand({ TableName: T, Item: marker }));
           await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: meta.pk, sk: m.sk } }));
         }
         return json(200, { deleted: items.length });
@@ -907,15 +963,25 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       // The browser keeps the mailbox passphrase sealed under `clientKey`; we keep only
       // `clientKey`. Neither half opens mail alone, and deleting ours ends that session.
       case "POST /v1/sessions": {
-        const { persistent } = (parseBody(event, 200) ?? {}) as { persistent?: unknown };
+        const { persistent, name } = (parseBody(event, 400) ?? {}) as { persistent?: unknown; name?: unknown };
         if (typeof persistent !== "boolean") throw new BadRequest("persistent must be true or false");
         const count = (await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :o", ExpressionAttributeValues: { ":o": sessionsGsi1(sub) }, Select: "COUNT" }))).Count ?? 0;
         if (count >= MAX_SESSIONS) throw new Conflict("Too many signed-in devices. Sign out of all devices, then sign in again.");
         const id = randomBytes(16).toString("base64url"), clientKey = randomBytes(32).toString("base64");
         const now = Math.floor(Date.now() / 1000), ttl = persistent ? PERSISTENT_SESSION_S : TAB_SESSION_S;
-        const item: SessionItem = { pk: sessionPk(id), sk: SESSION_SK, gsi1pk: sessionsGsi1(sub), gsi1sk: id, ownerSub: sub, clientKey, persistent, ttlSeconds: ttl, createdAt: new Date().toISOString(), expiresAt: now + ttl };
+        const item: SessionItem = { pk: sessionPk(id), sk: SESSION_SK, gsi1pk: sessionsGsi1(sub), gsi1sk: id, ownerSub: sub, clientKey, persistent, name: deviceName(name, event.requestContext.http?.userAgent), ttlSeconds: ttl, createdAt: new Date().toISOString(), expiresAt: now + ttl };
         await ddb.send(new PutCommand({ TableName: T, Item: item, ConditionExpression: "attribute_not_exists(pk)" }));
         return json(201, { id, clientKey, expiresAt: item.expiresAt });
+      }
+
+      case "GET /v1/sessions": {
+        // "Your devices". Never includes the client keys.
+        const { Items = [] } = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :o", ExpressionAttributeValues: { ":o": sessionsGsi1(sub) }, Limit: MAX_SESSIONS }));
+        const sessions = (Items as SessionItem[]).filter(s => s.ownerSub === sub && s.expiresAt * 1000 > Date.now())
+          // The expiry slides forward on every use, so it also says when that was.
+          .map(s => ({ id: s.gsi1sk, name: s.name ?? "A browser", lastUsedAt: new Date((s.expiresAt - s.ttlSeconds) * 1000).toISOString(), createdAt: s.createdAt }))
+          .sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+        return json(200, { sessions });
       }
 
       case "GET /v1/sessions/{id}/key": {
@@ -934,17 +1000,32 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
 
       case "DELETE /v1/sessions": {
         // Sign out of all devices: every sealed copy anywhere stops opening the mailbox.
-        let deleted = 0, start: Record<string, unknown> | undefined;
-        do {
-          const page = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :o", ExpressionAttributeValues: { ":o": sessionsGsi1(sub) }, ExclusiveStartKey: start }));
-          for (const it of (page.Items ?? []) as SessionItem[]) {
-            await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: it.pk, sk: SESSION_SK } }));
-            deleted++;
-          }
-          start = page.LastEvaluatedKey;
-        } while (start);
+        const deleted = await endSessions(sub);
         console.log(JSON.stringify({ event: "sessions-revoked", deleted }));
         return json(200, { deleted });
+      }
+
+      // ── Deleting an account ───────────────────────────────────────────────────────────
+      case "DELETE /v1/account": {
+        if (!users) throw new NotFound();
+        const { address: typed } = (parseBody(event, 400) ?? {}) as { address?: unknown };
+        const address = normalizeAddress(usernameOf(event));
+        if (typeof typed !== "string" || typed.trim().toLowerCase() !== address) throw new BadRequest("That isn’t this account’s address");
+        const signedInAt = Number(event.requestContext.authorizer?.jwt?.claims?.auth_time);
+        if (!(signedInAt * 1000 > Date.now() - FRESH_SIGN_IN_S * 1000)) throw new SignInAgain();
+        if (address.split("@")[1] !== config.signupDomain) throw new Conflict("Your address belongs to your company. Ask whoever manages it to remove you.");
+        const { Items: owned = [] } = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :d", ExpressionAttributeValues: { ":d": domainsGsi1(sub) }, Limit: 1 }));
+        if (owned.length) throw new Conflict("Remove your company’s domain first, in Settings on the web.");
+        const { Item } = await ddb.send(new GetCommand({ TableName: T, Key: { pk: mailboxPk(address), sk: META_SK }, ConsistentRead: true }));
+        const meta = Item as MailboxMeta | undefined;
+        if (meta && meta.ownerSub !== sub) throw new NotFound();
+        // Safe to repeat if it stops halfway. The mail itself (still encrypted) goes with the daily task.
+        await ddb.send(new PutCommand({ TableName: T, Item: retiredAddress(address) }));
+        if (meta) await closeMailbox(meta, address);
+        await endSessions(sub);
+        await users.remove(address);
+        console.log(JSON.stringify({ event: "account-deleted" }));
+        return json(200, { deleted: true });
       }
 
       // ── Your own domains ──────────────────────────────────────────────────────────────
@@ -1205,6 +1286,8 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
   }
 
   const api = async (event: Event): Promise<Result> => {
+    // Public: the oldest app version still allowed, so one with a security problem can be retired.
+    if (event.routeKey === "GET /v1/app") return { ...json(200, { minimum: config.minAppVersion ?? "1.0" }), headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } };
     if (event.routeKey === "GET /v1/brand") return publicBrand(event).catch(() => json(500, { error: "Something went wrong" }));
     const sub = event.requestContext.authorizer?.jwt?.claims?.sub;
     if (typeof sub !== "string" || !sub) return json(401, { error: "Unauthorized" });
@@ -1212,6 +1295,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       return await route(event, sub);
     } catch (e) {
       if (e instanceof BadRequest) return json(400, { error: e.message });
+      if (e instanceof SignInAgain) return json(403, { error: "Enter your password again first" });
       if (e instanceof NotFound) return json(404, { error: "Not found" });
       if (e instanceof Conflict || e instanceof SendConflict) return json(409, { error: e.message });
       // AWS service errors carry a reason worth keeping (no personal data); our own errors don't reach here.
@@ -1272,7 +1356,7 @@ export const handler = (event: Event | ScheduledTask) => {
       table: env("MAIL_TABLE"), bucket: env("MAIL_BUCKET"), configurationSet: env("SES_CONFIGURATION_SET"), region: env("AWS_REGION"),
       localDomains: env("LOCAL_MAIL_DOMAINS").split(",").map(d => d.trim().toLowerCase()),
       signupDomain: env("SIGNUP_DOMAIN").trim().toLowerCase(),
-      brandBucket: process.env.BRAND_BUCKET || undefined, brandUrl: process.env.BRAND_URL?.replace(/\/$/, "") || undefined,
+      brandBucket: process.env.BRAND_BUCKET || undefined, minAppVersion: process.env.MIN_APP_VERSION || undefined, brandUrl: process.env.BRAND_URL?.replace(/\/$/, "") || undefined,
     },
   }))(new CognitoIdentityProviderClient({}));
   // The daily schedule invokes this function directly; API Gateway events always carry routeKey.

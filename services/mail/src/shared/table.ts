@@ -8,6 +8,17 @@ export const mailboxPk = (address: string) => `MAILBOX#${normalizeAddress(addres
 export const META_SK = "META";
 export const messageSk = (receivedAt: string, id: string) => `MSG#${receivedAt}#${id}`;
 export const folderGsi1 = (address: string, folder: Folder) => `MAILBOX#${normalizeAddress(address)}#FOLDER#${folder}`;
+/**
+ * "What changed since…" for apps that keep an offline copy (gsi3). Every write to a message sets a
+ * new time; a deleted message leaves a marker so other devices drop it too.
+ */
+export const changesGsi3 = (address: string) => `MAILBOX#${normalizeAddress(address)}#CHANGES`;
+export const changeKeys = (address: string, id: string, at = new Date()) => ({ gsi3pk: changesGsi3(address), gsi3sk: `${at.toISOString()}#${id}` });
+/** How long a deletion is remembered. A device away for longer downloads its lists again. */
+export const DELETED_DAYS = 90;
+export const deletedSk = (msgSk: string) => `DELETED#${msgSk}`;
+export interface DeletedItem { pk: string; sk: string; type: "deleted"; msgSk: string; gsi3pk: string; gsi3sk: string; expiresAt: number }
+
 export const threadGsi2 = (threadId: string) => `THREAD#${threadId}`;
 /** Lets the API list the mailboxes a Cloud account owns (gsi1 on META items). */
 export const ownerGsi1 = (ownerSub: string) => `OWNER#${ownerSub}`;
@@ -45,6 +56,9 @@ export interface MessageItem {
   gsi1sk: string;
   gsi2pk: string;
   gsi2sk: string;
+  /** Absent on messages untouched since the changes index was added. */
+  gsi3pk?: string;
+  gsi3sk?: string;
   type: "message";
   id: string;
   mailbox: string;
