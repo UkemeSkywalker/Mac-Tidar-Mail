@@ -31,7 +31,7 @@ class ApiError(val status: Int, message: String) : Exception(message) {
 @Serializable data class Cipher(val header: String, val body: String, val attachments: List<String>, val keyFingerprint: String)
 @Serializable data class InternalCopy(val address: String, val header: String, val body: String, val attachments: List<String>, val keyFingerprint: String)
 @Serializable data class PlainAttachment(val filename: String, val contentType: String, val content: String)
-@Serializable data class ExternalPart(val subject: String, val text: String, val attachments: List<PlainAttachment> = emptyList())
+@Serializable data class ExternalPart(val subject: String, val text: String, val attachments: List<PlainAttachment>)
 @Serializable data class SendRequest(
     val clientId: String, val to: List<String>, val cc: List<String>, val bcc: List<String>, val inReplyTo: String? = null, val references: List<String>? = null,
     val external: ExternalPart? = null, val internal: List<InternalCopy>, val sentCopy: Cipher,

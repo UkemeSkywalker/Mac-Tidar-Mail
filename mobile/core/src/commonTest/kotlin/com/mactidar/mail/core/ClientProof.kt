@@ -28,6 +28,8 @@ private class MemoryStore : SecureStore {
 abstract class ClientProof {
     abstract val files: DatabaseFiles
     abstract fun readFile(path: String): ByteArray
+    /** Saves what the app sent, for the mail service's own checks (services/mail/test/api/mobile-requests.test.ts). */
+    open fun keep(name: String, requests: List<Pair<String, String>>) {}
 
     private class Phone(val server: SampleServer, files: DatabaseFiles) {
         val secure = MemoryStore()
@@ -72,9 +74,14 @@ abstract class ClientProof {
         store.refresh()
         until("sent after reconnecting") { store.state.value.waiting.isEmpty() && store.state.value.messages.any { it.folder == "sent" && it.subject == "Cap table" } }
         assertTrue(server.received.any { it.first.startsWith("PATCH") && "archive" in it.second })
+        // Inside and outside at once, answering a message, with a file whose name and type need tidying.
+        store.send(Outgoing("mixed-send-1", listOf(Person("Elena", "elena@mactidar.com")), listOf(Person("Tariq", "tariq@northgate-partners.example")), "Re: Roadmap", "Attached.", listOf(OutgoingFile("Plan \"v2\"/final.txt", "text/plain; charset=utf-8", 5, "aGVsbG8=")), replyTo = "<abc@mactidar.com>", references = listOf("<first@mactidar.com>"))) {}
+        store.send(Outgoing("inside-send-2", listOf(Person("Elena", "elena@mactidar.com")), subject = "No files", text = "Just words.")) {}
+        until("sent the rest") { listOf("Re: Roadmap", "No files").all { t -> store.state.value.messages.any { it.folder == "sent" && it.subject == t } } }
         phone.client.signOut()
         assertFalse(files.exists(phone.box().substringAfterLast('/')), "erased on sign-out")
         assertTrue(phone.secure.values.keys.none { it != "preferences" }, "nothing left: ${phone.secure.values.keys}")
+        keep("readsSearchesAndWorksOffline", server.received)
     }
 
     @Test fun nothingReadableIsStoredOrSent() = run {
@@ -93,6 +100,7 @@ abstract class ClientProof {
         assertTrue(saved.isNotEmpty())
         for (bytes in saved) bytes.decodeToString().let { text -> for (s in secrets + "Elena" + "PGP PRIVATE KEY BLOCK SecretNever") assertFalse(text.contains(s), "$s is readable on the phone") }
         phone.client.signOut()
+        keep("nothingReadableIsStoredOrSent", server.received)
     }
 
     @Test fun locksAndUnlocks() = run {
@@ -142,6 +150,7 @@ abstract class ClientProof {
         // Signing out everywhere erases this phone the next time it checks.
         phone.client.lock(); server.call("signOut", emptyMap()) { _, _, _ -> }
         phone.client.signOut()
+        keep("changesPasswordResetsAndRecovers", server.received)
     }
 
     @Test fun signsUp() = run {
@@ -198,5 +207,6 @@ abstract class ClientProof {
         until("changes reached the server") { server.received.count { it.first.startsWith("PATCH") } >= 4 }
         assertTrue(server.received.none { "/send" in it.first })
         phone.client.signOut()
+        keep("undoDraftsLabelsAndSnooze", server.received)
     }
 }

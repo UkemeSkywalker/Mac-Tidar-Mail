@@ -78,4 +78,6 @@ sqldelight {
 // Simulator tests read the shared test data straight from the repo.
 tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest>().configureEach {
     environment("SIMCTL_CHILD_TESTDATA", rootDir.resolve("testdata").path)
+    // -Precord=<folder> saves what the app sends to the server.
+    providers.gradleProperty("record").orNull?.let { environment("SIMCTL_CHILD_RECORD", it) }
 }
