@@ -1,5 +1,8 @@
 import Amplify
+// MailUI has an AuthError too; naming this one makes it the one meant below.
+import enum Amplify.AuthError
 import AWSCognitoAuthPlugin
+import AWSPluginsCore
 import Foundation
 import MailUI
 
