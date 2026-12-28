@@ -13,7 +13,7 @@ import com.fleeksoft.ksoup.safety.Safelist
 object HtmlMail {
     class Safe(val html: String, val blockedImages: Int, val links: Int, val suspiciousLinks: Int)
 
-    private val remoteStyle = Regex("url\\s*\\(|expression|@import|javascript:|\\\\", RegexOption.IGNORE_CASE)
+    private val remoteStyle = Regex("(?:url|image-set|image|cross-fade|src)\\s*\\(|expression|@import|javascript:|\\\\", RegexOption.IGNORE_CASE)
     private val embedded = Regex("^data:image/(png|jpe?g|gif|webp);base64,", RegexOption.IGNORE_CASE)
     private val https = Regex("^https://", RegexOption.IGNORE_CASE)
     private val link = Regex("^(https?:|mailto:)", RegexOption.IGNORE_CASE)
@@ -59,7 +59,7 @@ object HtmlMail {
         }
         for (el in doc.select("[background]")) { blocked++; el.removeAttr("background") }
         for (el in doc.select("[style]")) if (remoteStyle.containsMatchIn(el.attr("style"))) {
-            if (el.attr("style").contains("url", ignoreCase = true)) blocked++
+            if (Regex("url|image|cross-fade|src", RegexOption.IGNORE_CASE).containsMatchIn(el.attr("style"))) blocked++
             el.removeAttr("style")
         } else if (el.attr("style").contains("position", ignoreCase = true)) el.attr("style", el.attr("style").split(';').filterNot { it.trim().startsWith("position", ignoreCase = true) }.joinToString(";"))
         for (el in doc.select("[data-mt-link]")) el.removeAttr("data-mt-link")

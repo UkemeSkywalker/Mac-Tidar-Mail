@@ -9,6 +9,6 @@ class MailApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        graph = AppGraph(this, CognitoAuth(this), offerSample = BuildConfig.DEBUG)
+        graph = AppGraph(this, CognitoAuth(this), offerSample = BuildConfig.SAMPLE)
     }
 }

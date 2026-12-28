@@ -40,6 +40,10 @@ import com.mactidar.mail.core.WrongPassword
 import com.mactidar.mail.ui.res.Res
 import com.mactidar.mail.ui.res.mark
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import org.jetbrains.compose.resources.painterResource
 
@@ -52,6 +56,8 @@ class MailCore(private val files: DatabaseFiles, private val secure: SecureStore
 
     init { live.start() }
 
+    private var arriving: Job? = null
+
     suspend fun openSample() {
         val server = SampleServer()
         val auth = Auth(server)
@@ -60,9 +66,15 @@ class MailCore(private val files: DatabaseFiles, private val secure: SecureStore
         next.start()
         next.signIn(SampleServer.ADDRESS, SampleServer.PASSWORD)
         sample = server; client = next
+        // Someone writes while you're looking, so new mail can be seen arriving.
+        arriving = CoroutineScope(Dispatchers.Default).launch {
+            delay(45_000)
+            server.deliver(SampleServer.ADDRESS, "Amara Nwosu", "amara@mactidar.com", "Lunch tomorrow?", "I’m near your office from twelve. The place on the corner?\n\nAmara")
+        }
     }
 
     suspend fun closeSample() {
+        arriving?.cancel()
         val old = client
         client = live; sample = null
         old.forget(SampleServer.ADDRESS)

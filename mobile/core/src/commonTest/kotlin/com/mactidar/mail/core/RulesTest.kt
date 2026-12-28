@@ -8,10 +8,10 @@ class RulesTest {
     @Test fun removesAnythingThatRuns() {
         for (bad in listOf("<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "<svg onload=alert(1)>", "<iframe src='https://x.example'></iframe>", "<form action='https://x.example'><input name=p></form>",
             "<a href='javascript:alert(1)'>x</a>", "<a href=' java\nscript:alert(1)'>x</a>", "<style>@import url(https://x.example)</style>", "<link rel=stylesheet href=https://x.example>", "<meta http-equiv=refresh content='0;url=https://x.example'>",
-            "<base href='https://x.example'>", "<object data=x></object>", "<video src='https://x.example/v'></video>", "<div style='background:url(https://x.example/t)'>x</div>", "<div style='background:\\75rl(https://x.example/t)'>x</div>",
+            "<base href='https://x.example'>", "<object data=x></object>", "<video src='https://x.example/v'></video>", "<div style='background:url(https://x.example/t)'>x</div>", "<div style='background:\\75rl(https://x.example/t)'>x</div>", "<div style='background-image:image-set(\"https://x.example/t\" 1x)'>x</div>",
             "<math><mtext><table><mglyph><style><img src=x onerror=alert(1)></style></mglyph></table></mtext></math>", "<noscript><p title='</noscript><img src=x onerror=alert(1)>'></noscript>", "<table background='https://x.example/t'><tr><td>x</td></tr></table>")) {
             val html = clean("<p>hi</p>$bad", links = true, images = true).html.lowercase()
-            for (word in listOf("alert", "script:", "onerror", "onload", "iframe", "<form", "<input", "<style", "<link", "<meta", "<base", "<object", "<video", "url(", "75rl", "background=", "<svg")) assertFalse(word in html, "$word survived in: $html (from $bad)")
+            for (word in listOf("alert", "script:", "onerror", "onload", "iframe", "<form", "<input", "<style", "<link", "<meta", "<base", "<object", "<video", "url(", "image-set", "75rl", "background=", "<svg")) assertFalse(word in html, "$word survived in: $html (from $bad)")
             assertTrue("hi" in html)
         }
     }

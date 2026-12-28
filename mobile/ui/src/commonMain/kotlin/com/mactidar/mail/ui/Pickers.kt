@@ -106,7 +106,7 @@ internal fun Wheel(options: List<String>, selected: Int, modifier: Modifier = Mo
     LazyColumn(modifier.height((ROW * 5).dp), state, PaddingValues(vertical = (ROW * 2).dp), flingBehavior = rememberSnapFlingBehavior(state)) {
         items(options.size) { i ->
             Box(Modifier.fillMaxWidth().height(ROW.dp).clickable { scope.launch { state.animateScrollToItem(i) } }.semantics { this.selected = i == current }, Alignment.Center) {
-                Text(options[i], if (i == current) 18 else 16, 24, if (i == current) 600 else 400, if (i == current) colors.text else colors.outline, lines = 1)
+                Text(options[i], if (i == current) 18 else 16, 24, if (i == current) 600 else 400, if (i == current) colors.text else colors.muted, lines = 1)
             }
         }
     }

@@ -42,6 +42,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -143,7 +145,7 @@ private fun Welcome(core: MailCore, onCreate: () -> Unit, onSignIn: () -> Unit) 
                 Image(painterResource(Res.drawable.mark), "Mac Tidar Mail", Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(24.dp, 8.dp).size(44.dp, 30.dp))
             }
             Column(
-                Modifier.offset(y = (-28).dp).fillMaxWidth().background(forest.surface, RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)).padding(24.dp, 32.dp, 24.dp, 0.dp),
+                Modifier.offset(y = (-28).dp).fillMaxWidth().background(forest.surface, RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)).padding(24.dp, 32.dp, 24.dp, 0.dp).readable(472),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text("Email only\nyou can read", 36, 40, 600, forest.text, heading = true, spacing = -.034, align = TextAlign.Center, modifier = Modifier.semantics { heading() })
@@ -184,7 +186,7 @@ private fun Tour(onBack: () -> Unit, onDone: () -> Unit) {
             Box(Modifier.fillMaxSize().background(p.background)) {
                 Column(Modifier.fillMaxSize()) {
                     Picture(p.image, p.about, 602, Modifier.weight(1f))
-                    Column(Modifier.offset(y = (-28).dp).fillMaxWidth().background(colors.surface, RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)).padding(24.dp, 32.dp, 24.dp, 0.dp)) {
+                    Column(Modifier.offset(y = (-28).dp).fillMaxWidth().background(colors.surface, RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)).padding(24.dp, 32.dp, 24.dp, 0.dp).readable(472)) {
                         Heading(p.title)
                         Lead(p.text, Modifier.heightIn(min = 82.dp))
                         Row(Modifier.fillMaxWidth().padding(top = 22.dp).windowInsetsPadding(WindowInsets.navigationBars), verticalAlignment = Alignment.CenterVertically) {
@@ -627,11 +629,11 @@ internal fun PickTheme(client: MailClient, chosen: String, onDone: () -> Unit) =
 
 @Composable
 private fun DarkPage(center: Boolean, bottom: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    val light = colors.sbStrong != Color.White && !colors.dark
+    val light = colors.lightBar
     StatusBar(darkIcons = light)
     Column(Modifier.fillMaxSize().background(colors.sb).windowInsetsPadding(WindowInsets.statusBars)) {
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(28.dp, 24.dp, 28.dp, 0.dp), Arrangement.Center, if (center) Alignment.CenterHorizontally else Alignment.Start, content)
-        Column(Modifier.fillMaxWidth().windowInsetsPadding(sideInsets).padding(24.dp, 12.dp), Arrangement.spacedBy(8.dp), content = bottom)
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).readable().padding(28.dp, 24.dp, 28.dp, 0.dp), Arrangement.Center, if (center) Alignment.CenterHorizontally else Alignment.Start, content)
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(sideInsets).readable().padding(24.dp, 12.dp), Arrangement.spacedBy(8.dp), content = bottom)
     }
 }
 
@@ -660,6 +662,8 @@ internal fun LockedScreen(core: MailCore, client: MailClient, stage: Stage.Locke
     LaunchedEffect(Unit) { if (stage.biometric) { delay(350); biometrics() } }
     val name = unlockName(client)
     val field = if (colors.dark) colors else palettes[0]
+    // With the keyboard up there's only room for what matters: whose mailbox this is.
+    val tight = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     Box {
         DarkPage(true, bottom = {
             if (typing) {
@@ -677,9 +681,9 @@ internal fun LockedScreen(core: MailCore, client: MailClient, stage: Stage.Locke
             }
         }) {
             Image(painterResource(Res.drawable.mark), null, Modifier.size(94.dp, 64.dp))
-            Text("Mailbox locked", 29, 35, 600, colors.sbStrong, heading = true, spacing = -.028, modifier = Modifier.padding(top = 34.dp).semantics { heading() })
-            Text("Your mail stays encrypted on this phone until you unlock it.", 16, 24, color = colors.sbText, align = TextAlign.Center, modifier = Modifier.padding(top = 10.dp))
-            Row(Modifier.padding(top = 28.dp).heightIn(min = 52.dp).clip(RoundedCornerShape(26.dp)).background(colors.sbTrack).tap("Account options") { menu = true }.padding(8.dp, 6.dp, 14.dp, 6.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+            Text("Mailbox locked", 29, 35, 600, colors.sbStrong, heading = true, spacing = -.028, modifier = Modifier.padding(top = if (tight) 14.dp else 34.dp).semantics { heading() })
+            if (!tight) Text("Your mail stays encrypted on this phone until you unlock it.", 16, 24, color = colors.sbText, align = TextAlign.Center, modifier = Modifier.padding(top = 10.dp))
+            Row(Modifier.padding(top = if (tight) 14.dp else 28.dp).heightIn(min = 52.dp).clip(RoundedCornerShape(26.dp)).background(colors.sbTrack).tap("Account options") { menu = true }.padding(8.dp, 6.dp, 14.dp, 6.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
                 Box(Modifier.size(36.dp).background(colors.sbBadge, CircleShape), Alignment.Center) { Text(initials(stage.displayName), 13, 16, 600, colors.sbBadgeText, heading = true) }
                 Text(stage.address, 15.5, 21, color = colors.sbStrong, lines = 1, modifier = Modifier.weight(1f, false))
                 Icon("expand_more", 20, colors.sbStrong)

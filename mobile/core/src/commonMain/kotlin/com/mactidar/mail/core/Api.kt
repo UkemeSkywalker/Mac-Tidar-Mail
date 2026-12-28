@@ -2,6 +2,8 @@ package com.mactidar.mail.core
 
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutConfig
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.setBody
@@ -58,13 +60,14 @@ class MailApi(baseUrl: String, private val http: HttpClient, private val token: 
     @Serializable private data class Devices(val sessions: List<Device>)
     @Serializable private data class NewSession(val id: String)
 
-    private suspend fun raw(method: String, path: String, body: String? = null): String {
+    private suspend fun raw(method: String, path: String, body: String? = null, patient: Boolean = false): String {
         val bearer = try { token() } catch (e: AuthError) { throw ApiError(if (e.signedOut) 401 else 0, e.message!!) }
         val (status, text) = try {
             http.prepareRequest {
                 this.method = HttpMethod(method)
                 url(base + path)
                 header("authorization", "Bearer $bearer")
+                if (patient) timeout { requestTimeoutMillis = 300_000; socketTimeoutMillis = 300_000 }
                 if (body != null) { contentType(ContentType.Application.Json); setBody(body) }
             }.execute { it.status.value to it.bodyAsText() }
         } catch (e: CancellationException) { throw e } catch (e: Exception) { throw ApiError(0, "Couldn’t reach Mac Tidar Mail.") }
@@ -107,7 +110,11 @@ class MailApi(baseUrl: String, private val http: HttpClient, private val token: 
     suspend fun download(address: String, id: String, part: String, index: Int = 0): ByteArray {
         val link = get<Url>(box(address) + "/content?sk=${id.encodeURLParameter()}&part=$part&index=$index").url
         return try {
-            http.prepareRequest { url(link) }.execute { r ->
+            http.prepareRequest {
+                url(link)
+                // A big attachment on a weak signal may take minutes. It only fails if nothing arrives for a while.
+                timeout { requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS; socketTimeoutMillis = 45_000 }
+            }.execute { r ->
                 if (r.status.value !in 200..299) throw ApiError(r.status.value, "Download failed")
                 r.readRawBytes()
             }
@@ -123,7 +130,7 @@ class MailApi(baseUrl: String, private val http: HttpClient, private val token: 
         get<DirectoryKey>("/v1/keys?address=" + address.encodeURLParameter())
     } catch (e: ApiError) { if (e.status == 404) null else throw e }
 
-    suspend fun send(address: String, request: SendRequest) = json.decodeFromString<Sent>(raw("POST", box(address) + "/send", sparseJson.encodeToString(request))).message
+    suspend fun send(address: String, request: SendRequest) = json.decodeFromString<Sent>(raw("POST", box(address) + "/send", sparseJson.encodeToString(request), patient = true)).message
     suspend fun drafts(address: String) = get<Drafts>(box(address) + "/drafts").drafts
     suspend fun saveDraft(address: String, id: String, blob: String) { raw("PUT", box(address) + "/drafts/" + id, buildJsonObject { put("blob", blob) }.toString()) }
     suspend fun deleteDraft(address: String, id: String) { raw("DELETE", box(address) + "/drafts/" + id) }

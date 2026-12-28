@@ -11,7 +11,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="Mac Tidar Mail"
+        android:label="${label}"
         android:networkSecurityConfig="@xml/network_security"
         android:theme="@style/Theme.Mail"
         android:usesCleartextTraffic="false">

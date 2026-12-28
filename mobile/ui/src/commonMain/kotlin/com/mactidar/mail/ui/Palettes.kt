@@ -1,6 +1,7 @@
 package com.mactidar.mail.ui
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 
 // The six looks from the web app (app/globals.css), so both stay the same.
 class Tone(val background: Color, val text: Color, val dot: Color)
@@ -39,7 +40,10 @@ class Palette(
     val sbBadge: Color,
     val sbBadgeText: Color,
     val tones: Map<String, Tone>,
-)
+) {
+    /** The menu and header are pale, so the clock and battery above them must be dark. */
+    val lightBar get() = sb.luminance() > .4f
+}
 
 val palettes: List<Palette> = listOf(
     Palette(

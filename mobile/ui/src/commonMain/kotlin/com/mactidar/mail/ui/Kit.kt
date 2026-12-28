@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -174,7 +175,7 @@ internal fun Field(
             ) {
                 if (prefix != null) Text(prefix, 16, 22, color = c.muted, modifier = Modifier.padding(end = 12.dp))
                 Box(Modifier.weight(1f).padding(end = if (secret || trailing != null || suffix != null) 0.dp else 14.dp), Alignment.CenterStart) {
-                    if (value.isEmpty() && placeholder.isNotEmpty()) Text(placeholder, 16, 22, color = c.outline)
+                    if (value.isEmpty() && placeholder.isNotEmpty()) Text(placeholder, 16, 22, color = c.muted)
                     inner()
                 }
                 if (suffix != null) Text(suffix, 16, 22, color = c.muted, modifier = Modifier.padding(horizontal = 14.dp))
@@ -193,7 +194,7 @@ internal fun PickField(value: String, label: String, icon: String, placeholder: 
     Column(modifier, Arrangement.spacedBy(6.dp)) {
         Text(label, 13, 18, 500, c.muted)
         Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(shape).background(c.card).border(1.dp, if (problem != null) c.error else c.faint, shape).tap(onClick = onClick).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(value.ifEmpty { placeholder }, 16, 22, color = if (value.isEmpty()) c.outline else c.text, modifier = Modifier.weight(1f))
+            Text(value.ifEmpty { placeholder }, 16, 22, color = if (value.isEmpty()) c.muted else c.text, modifier = Modifier.weight(1f))
             Icon(icon, 22)
         }
         Problem(problem)
@@ -300,6 +301,9 @@ internal fun ToneDot(tone: String, size: Int = 12) = Box(Modifier.size(size.dp).
 
 internal val sideInsets @Composable get() = WindowInsets.navigationBars.union(WindowInsets.ime)
 
+/** Keeps lines and buttons a comfortable width on tablets, in the middle of the page. */
+internal fun Modifier.readable(max: Int = 520) = fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = max.dp).fillMaxWidth()
+
 /** Onboarding-style page: optional back arrow, scrolling content, buttons pinned at the bottom. */
 @Composable
 internal fun Page(onBack: (() -> Unit)? = null, step: Int? = null, title: String? = null, close: Boolean = false, background: Color = colors.surface, bottom: @Composable ColumnScope.() -> Unit = {}, content: @Composable ColumnScope.() -> Unit) {
@@ -317,8 +321,8 @@ internal fun Page(onBack: (() -> Unit)? = null, step: Int? = null, title: String
             }
             if (title != null) Text(title, 19, 26, 600, heading = true, spacing = -.015, modifier = Modifier.padding(start = 6.dp).semantics { heading() })
         } else Spacer(Modifier.height(20.dp))
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp, 14.dp, 24.dp, 16.dp), content = content)
-        Column(Modifier.fillMaxWidth().windowInsetsPadding(sideInsets).padding(24.dp, 12.dp, 24.dp, 12.dp), Arrangement.spacedBy(8.dp), content = bottom)
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).readable().padding(24.dp, 14.dp, 24.dp, 16.dp), content = content)
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(sideInsets).readable().padding(24.dp, 12.dp, 24.dp, 12.dp), Arrangement.spacedBy(8.dp), content = bottom)
     }
 }
 
@@ -333,8 +337,8 @@ internal fun ListPage(title: String, onBack: () -> Unit, action: @Composable Row
             Text(title, 19, 26, 600, heading = true, spacing = -.015, lines = 1, modifier = Modifier.weight(1f).padding(start = 6.dp).semantics { heading() })
             action()
         }
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 8.dp).then(if (bottom == null) Modifier.windowInsetsPadding(sideInsets) else Modifier), content = content)
-        if (bottom != null) Column(Modifier.fillMaxWidth().windowInsetsPadding(sideInsets).padding(20.dp, 12.dp), Arrangement.spacedBy(8.dp), content = bottom)
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 8.dp).then(if (bottom == null) Modifier.windowInsetsPadding(sideInsets) else Modifier).readable(680), content = content)
+        if (bottom != null) Column(Modifier.fillMaxWidth().windowInsetsPadding(sideInsets).readable(680).padding(20.dp, 12.dp), Arrangement.spacedBy(8.dp), content = bottom)
     }
 }
 
@@ -349,7 +353,7 @@ internal fun Sheet(open: Boolean, title: String, onClose: () -> Unit, showTitle:
         AnimatedVisibility(open, enter = slideInVertically(tween(240)) { it }, exit = slideOutVertically(tween(180)) { it }) {
             var drag by remember { mutableFloatStateOf(0f) }
             Column(
-                Modifier.offset { IntOffset(0, drag.toInt().coerceAtLeast(0)) }.fillMaxWidth().widthIn(max = 640.dp).clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(colors.card)
+                Modifier.offset { IntOffset(0, drag.toInt().coerceAtLeast(0)) }.widthIn(max = 640.dp).fillMaxWidth().clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(colors.card)
                     .pointerInput(Unit) { detectVerticalDragGestures(onDragEnd = { if (drag > 120) onClose(); drag = 0f }, onDragCancel = { drag = 0f }) { _, y -> drag += y } }
                     .semantics { paneTitle = title }.windowInsetsPadding(WindowInsets.statusBars).windowInsetsPadding(sideInsets).padding(top = 10.dp, bottom = 12.dp),
             ) {
@@ -387,7 +391,7 @@ internal fun BoxScope.ToastBar(toast: Toast?, lift: Dp, onDone: () -> Unit) {
     LaunchedEffect(toast) { if (toast != null) { kotlinx.coroutines.delay(if (toast.undo != null) 5500 else 3200); onDone() } }
     AnimatedVisibility(toast != null, Modifier.align(Alignment.BottomCenter).windowInsetsPadding(sideInsets).padding(16.dp, 0.dp, 16.dp, 12.dp + lift), enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut()) {
         val shown = last ?: return@AnimatedVisibility
-        Row(Modifier.fillMaxWidth().widthIn(max = 560.dp).shadow(12.dp, RoundedCornerShape(14.dp)).background(Color(0xFF191C17), RoundedCornerShape(14.dp)).heightIn(min = 52.dp).padding(start = 18.dp, end = 6.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().shadow(12.dp, RoundedCornerShape(14.dp)).background(Color(0xFF191C17), RoundedCornerShape(14.dp)).heightIn(min = 52.dp).padding(start = 18.dp, end = 6.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
             Text(shown.text, 15, 21, color = Color(0xFFF1F3EA), modifier = Modifier.weight(1f).padding(vertical = 12.dp))
             if (shown.undo != null) Box(Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp)).tap { shown.undo.invoke(); onDone() }.padding(horizontal = 14.dp), Alignment.Center) { Text("Undo", 15, 21, 600, Color(0xFF8CE2B5), heading = true) }
         }

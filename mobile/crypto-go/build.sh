@@ -14,8 +14,8 @@ PATH="$bin:$JAVA_HOME/bin:$PATH"
 export PATH
 what="${1:-all}"
 if [ "$what" != ios ]; then
-  # 16 KB page alignment is required by Google Play on Android 15 and later.
-  gomobile bind -target=android/arm64,android/amd64 -androidapi 28 -javapkg com.mactidar.mail \
+  # android/arm is for older and cheaper phones and tablets. 16 KB page alignment is required by Google Play on Android 15 and later.
+  gomobile bind -target=android/arm64,android/arm,android/amd64 -androidapi 28 -javapkg com.mactidar.mail \
     -trimpath -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" -o build/mailcrypto.aar .
   # Gradle libraries can't use a loose .aar, so lay it out as a tiny local repository.
   repo=build/m2/com/mactidar/mail/native/mailcrypto/1.0

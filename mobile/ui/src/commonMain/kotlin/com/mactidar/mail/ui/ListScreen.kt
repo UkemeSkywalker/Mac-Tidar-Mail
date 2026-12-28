@@ -57,6 +57,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -120,7 +122,7 @@ internal fun ListScreen(home: Home) {
     val picking = home.chosen.isNotEmpty()
     fun act(id: String, threads: List<String>) = swipe(home, id, threads) { targets = threads; sheet = "snooze" }
 
-    StatusBar(darkIcons = !colors.dark && colors.sbStrong != Color.White)
+    StatusBar(darkIcons = colors.lightBar)
     if (picking) BackGesture { home.chosen.clear() } else if (!inbox) BackGesture { home.show(Folders.INBOX) }
 
     Box(Modifier.fillMaxSize().background(colors.sb)) {
@@ -146,13 +148,20 @@ internal fun ListScreen(home: Home) {
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(colors.surface)) {
+                val list = home.list(home.folder + if (inbox) home.category else "")
+                val top = when (home.folder) {
+                    Folders.DRAFTS -> state.drafts.maxByOrNull { it.updatedAt }?.id
+                    Folders.OUTBOX -> state.waiting.firstOrNull()?.seq
+                    else -> state.waiting.firstOrNull()?.seq.takeIf { inbox && home.category == "primary" } ?: rows.firstOrNull()?.thread
+                }
+                StayAtTop(list, top)
                 val pull = rememberPullToRefreshState()
                 var pulled by remember { mutableStateOf(false) }
                 LaunchedEffect(pulled) { if (pulled) { home.store.refresh(); delay(700); pulled = false } }
                 PullToRefreshBox(pulled, { pulled = true }, Modifier.fillMaxSize(), pull, indicator = {
                     PullToRefreshDefaults.Indicator(pull, pulled, Modifier.align(Alignment.TopCenter), containerColor = colors.card, color = colors.primary)
                 }) {
-                    LazyColumn(Modifier.fillMaxSize(), home.list(home.folder + if (inbox) home.category else ""), PaddingValues(top = 6.dp, bottom = 130.dp)) {
+                    LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(top = 6.dp, bottom = 130.dp)) {
                         if (state.offline) item("offline") { Offline(state.waiting.size) }
                         if (state.lockedKeys > 0 && inbox) item("locked") {
                             Note("key", "Some older mail is locked", "It was encrypted with a key from before your password reset.", Modifier.padding(16.dp, 8.dp), "Recover older mail") { home.settings(SettingPage.Recover) }
@@ -186,6 +195,20 @@ internal fun ListScreen(home: Home) {
         SnoozeSheets(sheet == "snooze", { sheet = "" }) { at -> home.store.snooze(targets, at, untilWords(at)); home.chosen.clear() }
         LabelSheets(sheet == "labels", targets, home, state) { sheet = ""; home.chosen.clear() }
         MoveSheet(sheet == "move", home, targets, { sheet = "" }) { home.chosen.clear() }
+    }
+}
+
+/**
+ * A list holds on to the first row you can see, which would leave new mail just above the screen.
+ * At the top it follows the new mail instead; further down it stays where you're reading.
+ */
+@Composable
+private fun StayAtTop(list: LazyListState, top: Any?) {
+    val shown = remember(list) { arrayOf(top) }
+    SideEffect {
+        if (shown[0] == top) return@SideEffect
+        shown[0] = top
+        if (list.firstVisibleItemIndex == 0) list.requestScrollToItem(0)
     }
 }
 

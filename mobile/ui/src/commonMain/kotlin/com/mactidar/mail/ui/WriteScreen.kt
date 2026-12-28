@@ -47,6 +47,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import com.mactidar.mail.core.DraftContent
 import com.mactidar.mail.core.HtmlMail
@@ -212,7 +214,7 @@ internal fun WriteScreen(home: Home, d: DraftState) {
 
 @Composable
 private fun Label(name: String, content: @Composable () -> Unit) = Column {
-    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(20.dp, 0.dp, 8.dp, 0.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) { Text(name, 15, 20, color = colors.muted, modifier = Modifier.width(58.dp)); Box(Modifier.weight(1f)) { content() } }
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(20.dp, 0.dp, 8.dp, 0.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) { Text(name, 15, 20, color = colors.muted, modifier = Modifier.width(labelWidth)); Box(Modifier.weight(1f)) { content() } }
     Rule()
 }
 
@@ -223,7 +225,7 @@ private fun People(name: String, list: List<Person>, typing: String, onType: (St
     var focused by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { if (focus) { delay(300); runCatching { requester.requestFocus() } } }
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(20.dp, 0.dp, 8.dp, 0.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
-        Text(name, 15, 20, color = colors.muted, modifier = Modifier.width(58.dp))
+        Text(name, 15, 20, color = colors.muted, modifier = Modifier.width(labelWidth))
         FlowRow(Modifier.weight(1f).padding(vertical = 8.dp), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(6.dp)) {
             list.forEach { p ->
                 val shape = RoundedCornerShape(16.dp)
@@ -283,3 +285,6 @@ private fun Bottom(people: List<Person>, keys: Map<String, Boolean>, onDelete: (
         }
     }
 }
+
+/** Room for "Subject" on one line. Measured from its own text size, because phones enlarge small text more than large. */
+private val labelWidth @Composable get() = with(LocalDensity.current) { 15.sp.toDp() } * (58 / 15f)
