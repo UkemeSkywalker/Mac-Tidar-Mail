@@ -4,6 +4,7 @@ import com.mactidar.mail.db.MailDb
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +61,8 @@ class MailClient(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val working = Mutex()
+    /** Ending a leftover sign-in at startup. A new sign-in waits for it, or it could end that one instead. */
+    private var clearing: Job? = null
     private val _stage = MutableStateFlow<Stage>(Stage.Starting)
     val stage: StateFlow<Stage> = _stage.asStateFlow()
     private val _preferences = MutableStateFlow(secure.get("preferences")?.let { runCatching { json.decodeFromString<Preferences>(it.decodeToString()) }.getOrNull() } ?: Preferences())
@@ -99,7 +102,7 @@ class MailClient(
         val last = _preferences.value.lastAddress?.let(::load)
         if (last != null) { account = last; _stage.value = Stage.Locked(last.address, last.displayName, secure.hasProtected(last.address)); return }
         // Nothing on this phone to open: a leftover sign-in (iOS keeps them after an uninstall) is ended.
-        scope.launch { runCatching { if (auth.current() != null) auth.signOut(false) } }
+        clearing = scope.launch { runCatching { if (auth.current() != null) auth.signOut(false) } }
         _stage.value = Stage.SignedOut()
     }
 
@@ -118,6 +121,7 @@ class MailClient(
     suspend fun signInAfterSignUp(address: String): SignInStep? = password?.let { signIn(address, it) }
 
     suspend fun signIn(address: String, typed: String): SignInStep = work {
+        clearing?.join()
         password = typed; typedAddress = address
         // Amplify refuses to sign in over an old sign-in.
         if (auth.current() != null) auth.signOut(false)
@@ -307,10 +311,18 @@ class MailClient(
         } catch (e: CancellationException) { throw e } catch (_: Exception) {}
     }
 
-    /** The sign-in ran out. Saved and unsent mail stays on the phone, encrypted, for when they're back. */
-    private suspend fun signInAgain() = working.withLock {
-        store?.close(); store = null
-        _stage.value = Stage.SignedOut("Please sign in again. Your saved mail is still here.")
+    /**
+     * The server refused this phone's sign-in. If it was removed under "Your devices", its login was
+     * cancelled and everything saved goes. If the sign-in just ran out, saved and unsent mail stays on
+     * the phone, encrypted, for when they're back.
+     */
+    private suspend fun signInAgain() {
+        val id = account?.sessionId
+        if (id != null && try { !api.sessionAlive(id) } catch (_: ApiError) { false }) return signedOutElsewhere()
+        working.withLock {
+            store?.close(); store = null
+            _stage.value = Stage.SignedOut("Please sign in again. Your saved mail is still here.")
+        }
     }
 
     private suspend fun signedOutElsewhere() = working.withLock {

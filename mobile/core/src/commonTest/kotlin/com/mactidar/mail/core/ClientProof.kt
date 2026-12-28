@@ -123,6 +123,48 @@ abstract class ClientProof {
         phone.client.signOut()
     }
 
+    @Test fun signingInWaitsForTheStartupCleanUp() = run {
+        val server = SampleServer(); val scope = CoroutineScope(Dispatchers.Default)
+        server.call("signIn", mapOf("username" to SampleServer.ADDRESS, "password" to SampleServer.PASSWORD)) { _, _, _ -> } // left over from before
+        var held = false
+        server.beforeAnswering = { answer -> held = true; scope.launch { delay(1_500); answer() } }
+        val phone = Phone(server, files)
+        until("clean-up started") { held }
+        assertEquals(SignInStep.Done, phone.signIn())
+        delay(2_000)
+        phone.ready().refresh()
+        delay(500)
+        assertTrue(phone.client.stage.value is Stage.Open, "still signed in: ${phone.client.stage.value}")
+        phone.client.signOut()
+    }
+
+    @Test fun aRemovedPhoneErasesItself() = run {
+        val server = SampleServer(); val phone = Phone(server, files)
+        phone.signIn()
+        val store = phone.ready()
+        until("device registered") { server.received.any { it.first.endsWith("/key") } }
+        server.phoneRemoved = true
+        store.refresh()
+        until("signed out") { phone.client.stage.value is Stage.SignedOut }
+        assertFalse(files.exists(phone.box().substringAfterLast('/')), "saved mail is erased")
+        assertTrue(phone.secure.values.keys.none { it != "preferences" }, "nothing left: ${phone.secure.values.keys}")
+    }
+
+    @Test fun anExpiredSignInKeepsSavedMail() = run {
+        val server = SampleServer(); val phone = Phone(server, files)
+        phone.signIn()
+        val store = phone.ready()
+        until("device registered") { server.received.any { it.first.endsWith("/key") } }
+        server.signInExpired = true
+        store.refresh()
+        until("asked to sign in") { phone.client.stage.value is Stage.SignedOut }
+        assertTrue(files.exists(phone.box().substringAfterLast('/')), "saved mail stays")
+        server.signInExpired = false
+        assertEquals(SignInStep.Done, phone.signIn())
+        assertTrue(phone.ready().state.value.messages.isNotEmpty())
+        phone.client.signOut()
+    }
+
     @Test fun changesPasswordResetsAndRecovers() = run {
         val server = SampleServer(); val phone = Phone(server, files)
         phone.signIn(); phone.ready()

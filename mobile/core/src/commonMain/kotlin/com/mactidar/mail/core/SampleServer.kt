@@ -55,6 +55,12 @@ class SampleServer(private val seed: Boolean = true) : NativeAuth {
     val received = mutableListOf<Pair<String, String>>()
     /** Off: behaves like the server that is live today, without the newer calls. */
     var newerCalls = true
+    /** This phone was removed under "Your devices" elsewhere, which cancels its login. */
+    var phoneRemoved = false
+    /** The sign-in simply ran out; nobody removed this phone. */
+    var signInExpired = false
+    /** Holds back the first "who is signed in?" answer, as a slow phone does. */
+    var beforeAnswering: ((answer: () -> Unit) -> Unit)? = null
     /** Signed in too long ago to delete the account. */
     var longAgo = false
 
@@ -71,7 +77,7 @@ class SampleServer(private val seed: Boolean = true) : NativeAuth {
         if (!online && operation !in setOf("current", "signOut")) return fail("Network")
         val user = a["username"]
         when (operation) {
-            "current" -> ok(signedIn.orEmpty())
+            "current" -> { val was = signedIn.orEmpty(); beforeAnswering?.also { beforeAnswering = null }?.invoke { ok(was) } ?: ok(was) }
             "token" -> signedIn?.let { ok("sample") } ?: fail("NotAuthorizedException")
             "signIn" -> logins[user]?.takeIf { it.password == a["password"] }?.let {
                 if (it.confirmed) { signedIn = user; longAgo = false; ok("Done") } else ok("ConfirmSignUp")
@@ -116,6 +122,8 @@ class SampleServer(private val seed: Boolean = true) : NativeAuth {
         val parts = path.trim('/').split('/')
         fun ok(vararg p: Pair<String, JsonElement>) = 200 to JsonObject(p.toMap()).toString()
         fun notFound(): Nothing = throw ApiError(404, "Not found")
+        if (signInExpired) throw ApiError(401, "Unauthorized")
+        if (phoneRemoved) { if (path.endsWith("/key")) notFound(); throw ApiError(401, "This device was signed out. Please sign in again.") }
         when {
             path == "/v1/mailboxes" && method == "GET" -> { seedOnce(); return ok("mailboxes" to encode(listOfNotNull(boxes[user]))) }
             path == "/v1/mailboxes" -> { boxes[user] = ServerMailbox(user, logins.getValue(user).name); return ok("mailbox" to encode(boxes[user])) }
