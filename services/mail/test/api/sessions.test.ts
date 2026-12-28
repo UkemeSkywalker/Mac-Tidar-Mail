@@ -10,9 +10,9 @@ import { createHandler } from "../../src/api/handler";
 const ddb = mockClient(DynamoDBDocumentClient);
 const api = () => createHandler({ ddb: DynamoDBDocumentClient.from(new DynamoDBClient({})), s3: new S3Client({}), ses: new SESv2Client({}), account: async () => null,
   config: { table: "t", bucket: "b", configurationSet: "c", localDomains: ["mactidar.com"], region: "af-south-1", signupDomain: "mactidar.com" } });
-const call = async (routeKey: string, opts: { sub?: string; body?: unknown; id?: string } = {}) => {
+const call = async (routeKey: string, opts: { sub?: string; body?: unknown; id?: string; login?: string } = {}) => {
   const r = await api()({ routeKey, pathParameters: opts.id ? { id: opts.id } : undefined, body: opts.body === undefined ? undefined : JSON.stringify(opts.body), isBase64Encoded: false,
-    requestContext: { authorizer: { jwt: { claims: { sub: opts.sub ?? "sub-a" }, scopes: [] } } } } as unknown as APIGatewayProxyEventV2WithJWTAuthorizer);
+    requestContext: { authorizer: { jwt: { claims: { sub: opts.sub ?? "sub-a", ...(opts.login ? { origin_jti: opts.login } : {}) }, scopes: [] } } } } as unknown as APIGatewayProxyEventV2WithJWTAuthorizer);
   return { status: r.statusCode!, body: JSON.parse(r.body as string) };
 };
 const ID = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -56,5 +56,65 @@ describe("sign-in sessions", () => {
     ddb.on(QueryCommand).resolves({ Items: [{ pk: "SESSION#1" }, { pk: "SESSION#2" }] });
     expect(await call("DELETE /v1/sessions")).toMatchObject({ status: 200, body: { deleted: 2 } });
     expect(ddb.commandCalls(QueryCommand)[0]!.args[0].input.ExpressionAttributeValues).toEqual({ ":o": "SESSIONS#sub-a" });
+  });
+});
+
+describe("removing a device cancels its login", () => {
+  const session = (over = {}) => ({ pk: `SESSION#${ID}`, sk: "KEY", gsi1sk: ID, ownerSub: "sub-a", clientKey: "k", ttlSeconds: 100, expiresAt: future(), loginId: "lost-phone", ...over });
+  const ended = () => ddb.commandCalls(PutCommand).map(c => c.args[0].input.Item!).filter(i => i.sk === "ENDED");
+  beforeEach(() => {
+    ddb.on(GetCommand).resolves({});
+    ddb.on(GetCommand, { Key: { pk: `SESSION#${ID}`, sk: "KEY" } }).resolves({ Item: session() });
+    ddb.on(PutCommand).resolves({}); ddb.on(UpdateCommand).resolves({}); ddb.on(DeleteCommand).resolves({}); ddb.on(QueryCommand).resolves({ Count: 0, Items: [] });
+  });
+
+  it("remembers which login a device uses, including one that signs in again", async () => {
+    await call("POST /v1/sessions", { login: "login-1", body: { persistent: true } });
+    expect(ddb.commandCalls(PutCommand)[0]!.args[0].input.Item).toMatchObject({ loginId: "login-1" });
+    await call("GET /v1/sessions/{id}/key", { login: "login-2", id: ID });
+    expect(Object.values(ddb.commandCalls(UpdateCommand)[0]!.args[0].input.ExpressionAttributeValues!)).toContain("login-2");
+  });
+  it("keeps a phone on the list for as long as its login lasts", async () => {
+    await call("POST /v1/sessions", { login: "login-1", body: { persistent: true, name: "Mac Tidar Mail on iPhone" } });
+    expect(ddb.commandCalls(PutCommand)[0]!.args[0].input.Item!.ttlSeconds).toBe(90 * 86400);
+  });
+  it("cancels the login of the removed device, for longer than any login lasts", async () => {
+    expect((await call("DELETE /v1/sessions/{id}", { login: "laptop", id: ID })).status).toBe(200);
+    expect(ended()).toEqual([expect.objectContaining({ pk: "LOGIN#lost-phone", sk: "ENDED" })]);
+    expect(ended()[0]!.expiresAt).toBeGreaterThan(Date.now() / 1000 + 90 * 86400);
+  });
+  it("keeps the entry if cancelling fails, so removing it can be tried again", async () => {
+    ddb.on(PutCommand).rejects(new Error("down"));
+    expect((await call("DELETE /v1/sessions/{id}", { login: "laptop", id: ID })).status).toBe(500);
+    expect(ddb.commandCalls(DeleteCommand)).toHaveLength(0);
+  });
+  it("never cancels the login making the request: the website swaps its own entry when it unlocks", async () => {
+    await call("DELETE /v1/sessions/{id}", { login: "lost-phone", id: ID });
+    expect(ended()).toEqual([]);
+    expect(ddb.commandCalls(DeleteCommand)).toHaveLength(1);
+  });
+  it("can't cancel someone else's login", async () => {
+    await call("DELETE /v1/sessions/{id}", { sub: "sub-b", login: "theirs", id: ID });
+    expect(ended()).toEqual([]);
+    expect(ddb.commandCalls(DeleteCommand)).toHaveLength(0);
+  });
+  it("signing out everywhere cancels every other login", async () => {
+    ddb.on(QueryCommand).resolves({ Items: [session(), session({ pk: "SESSION#2", loginId: "tablet" }), session({ pk: "SESSION#3", loginId: "laptop" }), session({ pk: "SESSION#4", loginId: undefined })] });
+    expect(await call("DELETE /v1/sessions", { login: "laptop" })).toMatchObject({ status: 200, body: { deleted: 4 } });
+    expect(ended().map(i => i.pk)).toEqual(["LOGIN#lost-phone", "LOGIN#tablet"]);
+  });
+  it("refuses a cancelled login everywhere, and changes nothing", async () => {
+    ddb.on(GetCommand, { Key: { pk: "LOGIN#lost-phone", sk: "ENDED" } }).resolves({ Item: { pk: "LOGIN#lost-phone" } });
+    for (const route of ["GET /v1/mailboxes", "GET /v1/sessions", "POST /v1/sessions", "DELETE /v1/sessions", "DELETE /v1/account", "PATCH /v1/mailboxes/{address}/messages"])
+      expect((await call(route, { login: "lost-phone", body: { persistent: true } })).status, route).toBe(401);
+    expect(ddb.commandCalls(PutCommand)).toHaveLength(0);
+    expect(ddb.commandCalls(DeleteCommand)).toHaveLength(0);
+    // Phones ask this one whether they were removed; 404 tells them to erase their saved mail.
+    expect((await call("GET /v1/sessions/{id}/key", { login: "lost-phone", id: ID })).status).toBe(404);
+    expect((await call("GET /v1/sessions", { login: "laptop" })).status).toBe(200);
+  });
+  it("lets nobody in when it can't check", async () => {
+    ddb.on(GetCommand, { Key: { pk: "LOGIN#laptop", sk: "ENDED" } }).rejects(new Error("down"));
+    expect((await call("GET /v1/sessions", { login: "laptop" })).status).toBe(500);
   });
 });

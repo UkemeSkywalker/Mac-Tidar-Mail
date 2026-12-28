@@ -18,6 +18,7 @@ import { cloudFrontWebHosts, webHostName, type WebHost, type WebHosts } from "..
 import { randomBytes } from "node:crypto";
 import { AdminCreateUserCommand, AdminDeleteUserCommand, AdminGetUserCommand, CognitoIdentityProviderClient } from "@aws-sdk/client-cognito-identity-provider";
 import { changeKeys, changesGsi3, DELETED_DAYS, deletedSk, type DeletedItem, draftSk, folderGsi1, mailboxPk, META_SK, ownerGsi1, SETTINGS_SK, type DraftItem, type Folder, type MailboxMeta, type MessageItem, type SettingsItem } from "../shared/table";
+import { endLogin, loginEnded, loginOf } from "../shared/logins";
 import { Conflict as SendConflict, sendMessage } from "./send";
 import { validateSend } from "./send-validate";
 import { retiredAddress, displayNameOf, NEW_MAILBOX_DAILY_LIMIT, parseAddress, parseBackupEmail, parseLocalPart, parseName, reservationKey, type Reservation } from "../shared/accounts";
@@ -28,12 +29,14 @@ import { BadRequest, FOLDERS, validateKeyState, validatePatch, validateSettings,
 const MAX_SESSIONS = 50;
 /** "Keep me signed in": ends after 30 days without use. */
 const PERSISTENT_SESSION_S = 30 * 86400;
+/** The phone apps stay signed in for 90 days, so they stay listed, and removable, just as long. */
+const APP_SESSION_S = 90 * 86400;
 /** Tab-only sign-in: the browser drops its ID when the tab closes; ours goes after 12 hours unused. */
 const TAB_SESSION_S = 12 * 3600;
 const SESSION_SK = "KEY";
 const sessionPk = (id: string) => `SESSION#${id}`;
 const sessionsGsi1 = (sub: string) => `SESSIONS#${sub}`;
-interface SessionItem { pk: string; sk: string; gsi1pk: string; gsi1sk: string; ownerSub: string; clientKey: string; persistent: boolean; /** Shown under "Your devices". */ name?: string; ttlSeconds: number; createdAt: string; expiresAt: number }
+interface SessionItem { pk: string; sk: string; gsi1pk: string; gsi1sk: string; ownerSub: string; clientKey: string; persistent: boolean; /** Shown under "Your devices". */ name?: string; /** The Cognito login this device uses, cancelled when the device is removed. */ loginId?: string; ttlSeconds: number; createdAt: string; expiresAt: number }
 
 export interface ApiConfig {
   table: string; bucket: string; configurationSet: string; localDomains: string[]; region: string; signupDomain: string;
@@ -557,12 +560,22 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     await ddb.send(new UpdateCommand({ TableName: T, Key: { pk: meta.pk, sk: META_SK }, UpdateExpression: "SET #s = :d", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":d": "deleted" } }));
   }
 
-  async function endSessions(sub: string): Promise<number> {
+  /**
+   * Ends one session and cancels the login of the device that held it. Never the login making this
+   * request (`current`): the web app replaces its own session on every unlock, and a device that
+   * signs itself out revokes its own tokens. Cancels first, so a failure leaves the device listed.
+   */
+  async function endSession(s: SessionItem, current: string | undefined) {
+    if (s.loginId && s.loginId !== current) await endLogin(ddb, T, s.loginId);
+    await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: s.pk, sk: SESSION_SK } }));
+  }
+
+  async function endSessions(sub: string, current: string | undefined): Promise<number> {
     let deleted = 0, start: Record<string, unknown> | undefined;
     do {
       const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :o", ExpressionAttributeValues: { ":o": sessionsGsi1(sub) }, ExclusiveStartKey: start }));
       for (const it of (page.Items ?? []) as SessionItem[]) {
-        await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: it.pk, sk: SESSION_SK } }));
+        await endSession(it, current);
         deleted++;
       }
       start = page.LastEvaluatedKey;
@@ -710,7 +723,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     return items as MessageItem[];
   }
 
-  async function route(event: Event, sub: string): Promise<Result> {
+  async function route(event: Event, sub: string, login: string | undefined): Promise<Result> {
     const p = event.pathParameters ?? {};
     const q = event.queryStringParameters ?? {};
 
@@ -968,8 +981,8 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         const count = (await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :o", ExpressionAttributeValues: { ":o": sessionsGsi1(sub) }, Select: "COUNT" }))).Count ?? 0;
         if (count >= MAX_SESSIONS) throw new Conflict("Too many signed-in devices. Sign out of all devices, then sign in again.");
         const id = randomBytes(16).toString("base64url"), clientKey = randomBytes(32).toString("base64");
-        const now = Math.floor(Date.now() / 1000), ttl = persistent ? PERSISTENT_SESSION_S : TAB_SESSION_S;
-        const item: SessionItem = { pk: sessionPk(id), sk: SESSION_SK, gsi1pk: sessionsGsi1(sub), gsi1sk: id, ownerSub: sub, clientKey, persistent, name: deviceName(name, event.requestContext.http?.userAgent), ttlSeconds: ttl, createdAt: new Date().toISOString(), expiresAt: now + ttl };
+        const now = Math.floor(Date.now() / 1000), ttl = !persistent ? TAB_SESSION_S : typeof name === "string" ? APP_SESSION_S : PERSISTENT_SESSION_S; // only the apps name themselves
+        const item: SessionItem = { pk: sessionPk(id), sk: SESSION_SK, gsi1pk: sessionsGsi1(sub), gsi1sk: id, ownerSub: sub, clientKey, persistent, name: deviceName(name, event.requestContext.http?.userAgent), loginId: login, ttlSeconds: ttl, createdAt: new Date().toISOString(), expiresAt: now + ttl };
         await ddb.send(new PutCommand({ TableName: T, Item: item, ConditionExpression: "attribute_not_exists(pk)" }));
         return json(201, { id, clientKey, expiresAt: item.expiresAt });
       }
@@ -988,19 +1001,19 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         // Each use slides the expiry forward: sessions end after a stretch of no use.
         const s = await ownedSession(sub, p.id);
         const expiresAt = Math.floor(Date.now() / 1000) + s.ttlSeconds;
-        await ddb.send(new UpdateCommand({ TableName: T, Key: { pk: s.pk, sk: SESSION_SK }, UpdateExpression: "SET expiresAt = :e", ConditionExpression: "ownerSub = :s", ExpressionAttributeValues: { ":e": expiresAt, ":s": sub } }));
+        await ddb.send(new UpdateCommand({ TableName: T, Key: { pk: s.pk, sk: SESSION_SK }, UpdateExpression: login ? "SET expiresAt = :e, loginId = :l" : "SET expiresAt = :e", ConditionExpression: "ownerSub = :s", ExpressionAttributeValues: { ":e": expiresAt, ":s": sub, ...(login ? { ":l": login } : {}) } }));
         return json(200, { clientKey: s.clientKey, expiresAt });
       }
 
       case "DELETE /v1/sessions/{id}": {
         const s = await ownedSession(sub, p.id).catch(e => { if (e instanceof NotFound) return null; throw e; });
-        if (s) await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: s.pk, sk: SESSION_SK }, ConditionExpression: "ownerSub = :s", ExpressionAttributeValues: { ":s": sub } }));
+        if (s) await endSession(s, login);
         return json(200, { deleted: true });
       }
 
       case "DELETE /v1/sessions": {
         // Sign out of all devices: every sealed copy anywhere stops opening the mailbox.
-        const deleted = await endSessions(sub);
+        const deleted = await endSessions(sub, login);
         console.log(JSON.stringify({ event: "sessions-revoked", deleted }));
         return json(200, { deleted });
       }
@@ -1022,7 +1035,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         // Safe to repeat if it stops halfway. The mail itself (still encrypted) goes with the daily task.
         await ddb.send(new PutCommand({ TableName: T, Item: retiredAddress(address) }));
         if (meta) await closeMailbox(meta, address);
-        await endSessions(sub);
+        await endSessions(sub, login);
         await users.remove(address);
         console.log(JSON.stringify({ event: "account-deleted" }));
         return json(200, { deleted: true });
@@ -1292,7 +1305,13 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     const sub = event.requestContext.authorizer?.jwt?.claims?.sub;
     if (typeof sub !== "string" || !sub) return json(401, { error: "Unauthorized" });
     try {
-      return await route(event, sub);
+      const login = loginOf(event.requestContext.authorizer?.jwt?.claims);
+      if (login && await loginEnded(ddb, T, login)) {
+        // This is how a phone asks whether it was removed: 404 tells it to erase its saved mail.
+        if (event.routeKey === "GET /v1/sessions/{id}/key") throw new NotFound();
+        return json(401, { error: "This device was signed out. Please sign in again." });
+      }
+      return await route(event, sub, login);
     } catch (e) {
       if (e instanceof BadRequest) return json(400, { error: e.message });
       if (e instanceof SignInAgain) return json(403, { error: "Enter your password again first" });
