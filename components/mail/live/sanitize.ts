@@ -41,6 +41,17 @@ export function isMismatched(text: string, href: string): boolean {
   return !(real === claimed || real.endsWith(`.${claimed}`));
 }
 
+/** CSS that can load something. Any backslash counts: escapes can spell every one of these another way. */
+const loadingCss = /url\s*\(|image-set\s*\(|image\s*\(|cross-fade\s*\(|src\s*\(|expression|@import|\\/i;
+
+/**
+ * Content-Security-Policy for the frame that shows an email: a second lock, enforced by the browser,
+ * in case something gets past the sanitizer. Inline (cid) pictures are blob: URLs.
+ */
+export function framePolicy(images: boolean): string {
+  return `default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:${images ? " https:" : ""}`;
+}
+
 export function sanitizeEmailHtml(html: string, inlineImages: Record<string, string>, opts: SanitizeOptions = {}): SanitizedEmail {
   let blockedImages = 0, links = 0, suspiciousLinks = 0;
   const purify = DOMPurify();
@@ -52,7 +63,12 @@ export function sanitizeEmailHtml(html: string, inlineImages: Record<string, str
   // Decide about images and backgrounds before DOMPurify validates attributes, and only
   // insert our own blob: URLs afterwards (DOMPurify would otherwise reject the scheme).
   const inline = new WeakMap<Element, string>();
-  const remote = /url\s*\(\s*['"]?\s*(https?:)?\/\//i;
+  // <style> blocks stay when images are shown (framePolicy still limits what they load), so newsletters keep their layout.
+  purify.addHook("uponSanitizeElement", node => {
+    if (node.nodeName !== "STYLE" || opts.images || !loadingCss.test(node.textContent ?? "")) return;
+    blockedImages++;
+    node.parentNode?.removeChild(node);
+  });
   purify.addHook("beforeSanitizeAttributes", node => {
     if (!(node instanceof Element)) return;
     if (node.nodeName === "IMG" && node.hasAttribute("src")) {
@@ -68,7 +84,7 @@ export function sanitizeEmailHtml(html: string, inlineImages: Record<string, str
       }
     }
     if (node.hasAttribute("background")) { blockedImages++; node.removeAttribute("background"); }
-    if (remote.test(node.getAttribute("style") ?? "")) { blockedImages++; node.removeAttribute("style"); }
+    if (loadingCss.test(node.getAttribute("style") ?? "")) { blockedImages++; node.removeAttribute("style"); }
   });
   purify.addHook("afterSanitizeAttributes", node => {
     if (node instanceof Element && inline.has(node)) node.setAttribute("src", inline.get(node)!);

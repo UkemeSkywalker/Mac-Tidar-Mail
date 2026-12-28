@@ -8,9 +8,11 @@
 // 4. The result renders in a sandboxed iframe without allow-scripts, so even a sanitizer
 //    bypass can't run code. allow-same-origin lets us measure the content height and catch
 //    clicks on flagged links; the email itself still can't run anything.
+// 5. The iframe has its own Content-Security-Policy: no remote images until the reader shows them,
+//    and nothing else remote ever, even if the sanitizer misses a way to ask for it.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../ui";
-import { linkHost, sanitizeEmailHtml, splitTextLinks } from "./sanitize";
+import { framePolicy, linkHost, sanitizeEmailHtml, splitTextLinks } from "./sanitize";
 
 const FRAME_STYLE = `<style>html,body{margin:0;padding:0;background:#fff;color:#1f2328;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}a{color:#1a5fb4}a[data-mt-link=off]{color:inherit;text-decoration:underline dotted;cursor:help}a[data-mt-link=suspicious]{color:#b3261e}pre{white-space:pre-wrap}</style>`;
 
@@ -87,7 +89,7 @@ export function SafeHtml({ html, inlineImages, exposure }: { html: string; inlin
         title="Email content"
         sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
         referrerPolicy="no-referrer"
-        srcDoc={`<!doctype html><html><head><meta charset="utf-8">${FRAME_STYLE}</head><body>${result.html}</body></html>`}
+        srcDoc={`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${framePolicy(exposure.images)}">${FRAME_STYLE}</head><body>${result.html}</body></html>`}
         className="w-full rounded-m-lg border border-m-line/60 bg-white"
         style={{ height }}
       />

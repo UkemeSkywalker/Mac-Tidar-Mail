@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { claimedHost, isMismatched, sanitizeEmailHtml, splitTextLinks } from "../../../../components/mail/live/sanitize";
+import { claimedHost, framePolicy, isMismatched, sanitizeEmailHtml, splitTextLinks } from "../../../../components/mail/live/sanitize";
 
 const clean = (html: string, inline: Record<string, string> = {}) => sanitizeEmailHtml(html, inline);
 
@@ -63,6 +63,49 @@ describe("links and images are off until shown", () => {
     expect(claimedHost("Click here")).toBeNull();
     expect(isMismatched("paypal.com", "https://paypal.com.evil.example/")).toBe(true);
     expect(isMismatched("paypal.com", "mailto:x@paypal.com")).toBe(false);
+  });
+});
+
+describe("CSS can't load anything remote while images are off", () => {
+  const styles: [string, string][] = [
+    ["an escaped url()", String.raw`background:\75rl(https://t.example/x)`],
+    ["a six-digit escape", String.raw`background:\000075 rl(https://t.example/x)`],
+    ["an escaped address inside url()", String.raw`background:url(\68ttps://t.example/x)`],
+    ["image-set()", `background-image:image-set('https://t.example/x' 1x)`],
+    ["-webkit-image-set()", `background-image:-webkit-image-set('https://t.example/x' 1x)`],
+    ["image()", `background-image:image('https://t.example/x')`],
+    ["cross-fade()", `background-image:cross-fade('https://t.example/x', white)`],
+    ["src()", `background-image:src('https://t.example/x')`],
+    ["a comment before the address", `background-image:image-set(/**/'https://t.example/x' 1x)`],
+    ["a comment between properties", `color:red;/* url */background:URL( 'https://t.example/x')`],
+  ];
+  it.each(styles)("drops a style attribute with %s", (_name, style) => {
+    const r = clean(`<div style="${style}">x</div>`);
+    expect(r.html).toBe("<div>x</div>");
+    expect(r.blockedImages).toBe(1);
+  });
+  it.each(styles)("drops a <style> block with %s", (_name, style) => {
+    const r = clean(`<p>x</p><style>p{${style}}</style>`);
+    expect(r.html).toBe("<p>x</p>");
+    expect(r.blockedImages).toBe(1);
+  });
+  it("drops a <style> block with @import", () => {
+    expect(clean(`<p>x</p><style>@import "https://t.example/x.css";</style>`).html).toBe("<p>x</p>");
+  });
+  it("keeps ordinary styles", () => {
+    const mail = `<p style="color: red; background: #fff">x</p><style>p{margin:0}</style>`;
+    expect(clean(mail)).toMatchObject({ html: mail, blockedImages: 0 });
+  });
+  it("keeps a <style> block's backgrounds once images are shown", () => {
+    const mail = `<p>x</p><style>p{background:url(https://cdn.shop.example/b.png)}</style>`;
+    expect(sanitizeEmailHtml(mail, {}, { images: true }).html).toBe(mail);
+  });
+});
+
+describe("the email frame's own policy", () => {
+  it("allows only embedded and decrypted pictures until images are shown", () => {
+    expect(framePolicy(false)).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:");
+    expect(framePolicy(true)).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data: blob: https:");
   });
 });
 
