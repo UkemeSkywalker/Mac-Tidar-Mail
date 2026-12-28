@@ -8,5 +8,6 @@ object Service {
     const val WEB = "https://mail.mactidar.com"
     const val REGION = "af-south-1"
     const val USER_POOL = "af-south-1_8iVktR1fi"
-    const val CLIENT = "3qlbcvumgik9nkr2lldo235h4s"
+    /** The phone apps' own sign-in connection, separate from the web app's. */
+    const val CLIENT = "64mi8vm7qni5uudmvi4nahn33r"
 }
