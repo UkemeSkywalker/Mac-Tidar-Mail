@@ -9,6 +9,8 @@ import { BadRequest } from "../api/validate";
 /** Free-tier limits. */
 export const MAX_DOMAINS_PER_ACCOUNT = 2;
 export const MAX_PEOPLE_PER_DOMAIN = 25;
+/** Invite emails per day, for a domain and for its owner: a full team plus some resends. */
+export const MAX_INVITES_PER_DAY = 30;
 export const DOMAIN_DAILY_RECIPIENT_LIMIT = 500;
 /** A domain that hasn't passed its checks by then is released, so nobody can sit on a name. */
 export const PENDING_DOMAIN_DAYS = 3;
@@ -59,9 +61,13 @@ export interface DomainItem {
   checks: DomainChecks;
   createdAt: string;
   checkedAt?: string;
+  /** When the scheduled check last started on it. Later than `checkedAt`: that check didn't finish. */
+  triedAt?: string;
   verifiedAt?: string;
   /** Why it was suspended. DNS suspensions lift by themselves once the records are back; abuse ones don't. */
   suspendedFor?: "dns" | "abuse";
+  /** When the owner was told sending is paused; cleared when a new pause starts. */
+  pauseNoticedAt?: string;
   /** The company logo in the brand bucket (`logos/…`), shown to everyone on the domain. */
   logoKey?: string;
   /** mail.<domain>: Mac Tidar Mail on the company's own web address, once its owner sets it up. */
@@ -85,7 +91,7 @@ export interface ClaimItem {
   token: string;
   dkimTokens: string[];
   checks: ClaimChecks;
-  createdAt: string; checkedAt?: string;
+  createdAt: string; checkedAt?: string; triedAt?: string;
   /** An uploaded logo waiting for verification (`uploads/…`, never served publicly). */
   pendingLogoKey?: string;
   remindedAt?: string; warnedAt?: string;
@@ -95,7 +101,8 @@ export interface ClaimItem {
 
 /** A business sign-up's address on a domain that isn't verified yet, so the winner can remove the others'. */
 export interface SignupItem {
-  pk: string; sk: string; type: "signup"; address: string; createdAt: string; expiresAt: number;
+  pk: string; sk: string; type: "signup"; address: string; createdAt: string;
+  // No expiry: the record is the only way to find the account, so it goes only when the account does.
   /** The sign-up's backup email, to limit sign-ups per email (gsi1 `SIGNUPEMAIL#<email>`). */
   email?: string; gsi1pk?: string; gsi1sk?: string;
   /** gsi2 `SIGNUPS`: listed by the daily task, which removes ones that never set up their domain. */
@@ -123,6 +130,10 @@ export interface PersonItem {
   /** "invited" until they first sign in and their mailbox is created. */
   status: "invited" | "active";
   createdAt: string; activatedAt?: string;
+  /** The invited account's ID: only it may open this mailbox. Missing on people added before it was recorded. */
+  sub?: string;
+  /** Set while the invited account is being created; nobody can open the mailbox until it's gone. */
+  invitePending?: boolean;
 }
 
 /** A removed person's mailbox, deleted in the background by the daily task (gsi2 `PURGES`). */
@@ -274,8 +285,8 @@ export const logoPrefix = (domain: string) => `logos/${domain}/`;
 export const pendingExpiry = (createdAt: string) => new Date(Date.parse(createdAt) + PENDING_DOMAIN_DAYS * 86400_000);
 
 /**
- * Which domains are "ours": Mac Tidar's own, plus every active customer domain. Mail between
- * addresses on these is delivered directly and end-to-end encrypted. Customer domains are looked up
+ * Which domains are "ours": Mac Tidar's own, plus customer domains. Mail between addresses on
+ * these is delivered directly and end-to-end encrypted. A pause for abuse stops a domain's sending only. Customer domains are looked up
  * in the table and cached briefly, so a Lambda doesn't read the same domain for every message.
  */
 export function domainDirectory(ddb: DynamoDBDocumentClient, table: string, own: string[], ttlMs = 60_000) {
@@ -293,8 +304,22 @@ export function domainDirectory(ddb: DynamoDBDocumentClient, table: string, own:
     isOwn,
     /** The customer domain, if `domain` is one (any status). */
     lookup,
-    /** True for Mac Tidar's own domains and active customer domains. */
-    async isLocal(domain: string) { return isOwn(domain) || (await lookup(domain))?.status === "active"; },
+    /**
+     * True when mail for `domain` should be handed over directly: our own domains, active customer
+     * domains, and ones whose sending is paused but whose mail still points here. Not ones with a
+     * DNS problem: their mail may have moved to another provider.
+     */
+    async isLocal(domain: string) {
+      if (isOwn(domain)) return true;
+      const d = await lookup(domain);
+      return d?.status === "active" || (d?.status === "suspended" && d.suspendedFor === "abuse" && d.checks.mx);
+    },
+    /** True when mail that reached us for `domain` must be delivered: any domain that was verified, paused or not. */
+    async receives(domain: string) {
+      if (isOwn(domain)) return true;
+      const d = await lookup(domain);
+      return !!d && d.status !== "pending";
+    },
     /** Sending from a customer domain needs it active (DNS correct, not paused for abuse). */
     async canSendFrom(domain: string) { return isOwn(domain) || (await lookup(domain))?.status === "active"; },
   };

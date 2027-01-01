@@ -353,7 +353,7 @@ resource "aws_cloudwatch_metric_alarm" "errors" {
 
 output "api_url" { value = aws_apigatewayv2_stage.default.invoke_url }
 
-# Daily: re-check every connected domain's DNS and release ones never verified.
+# Daily: re-check every connected domain's DNS, and delete what's been removed (clean_up).
 resource "aws_cloudwatch_event_rule" "domains" {
   name                = "${local.function_name}-check-domains"
   description         = "Re-check customer domains and release unverified ones."
@@ -364,6 +364,14 @@ resource "aws_cloudwatch_event_target" "domains" {
   rule  = aws_cloudwatch_event_rule.domains.name
   arn   = aws_lambda_function.api.arn
   input = jsonencode({ task = "check-domains" })
+}
+
+# Same schedule, its own run: deletes removed people's mail, abandoned sign-ups and web addresses
+# turned off, so slow domain checks can never hold the deletions up.
+resource "aws_cloudwatch_event_target" "clean_up" {
+  rule  = aws_cloudwatch_event_rule.domains.name
+  arn   = aws_lambda_function.api.arn
+  input = jsonencode({ task = "clean-up" })
 }
 
 resource "aws_lambda_permission" "domains" {

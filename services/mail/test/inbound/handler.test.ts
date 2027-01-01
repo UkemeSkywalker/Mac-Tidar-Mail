@@ -210,4 +210,18 @@ describe("customer domains", () => {
     const stored = items.map(i => (i as { mailbox: string }).mailbox);
     expect(stored).toEqual(["ana@zetca.pro"]);
   });
+  it("delivers to a paused domain, and still refuses outside mail posing as it", async () => {
+    for (const suspendedFor of ["abuse", "dns"]) {
+      items = [];
+      ddbBase.on(GetCommand).callsFake(i => ({ Item: i.Key.pk === "DOMAIN#zetca.pro" ? { type: "domain", domain: "zetca.pro", status: "suspended", suspendedFor }
+        : i.Key.pk === "MAILBOX#ana@zetca.pro" ? { pk: i.Key.pk, sk: "META", address: "ana@zetca.pro", ownerSub: "sub-ana", displayName: "Ana", status: "active", createdAt: "x",
+          keyState: { version: 1, address: "ana@zetca.pro", primaryFingerprint: fingerprint, keys: [{ fingerprint, publicKey, privateKey: "locked", status: "active", createdAt: "x" }], recovery: null } } : undefined }));
+      stubRaw();
+      await handler()(event({}, ["ana@zetca.pro"]));
+      expect(items, suspendedFor).toHaveLength(1);
+      stubRaw(rfc822("boss@zetca.pro"));
+      await handler()(event({ dmarc: "FAIL" }, ["ana@zetca.pro"]));
+      expect(items, suspendedFor).toHaveLength(1);
+    }
+  });
 });

@@ -1,7 +1,8 @@
 // SES delivery events (SNS) → delivery status on the sender's Sent copy.
 // SES's account-level suppression list already stops mail to bounced/complaining addresses.
 // Customer domains: too many complaints or hard bounces in a day pauses the domain's sending,
-// protecting the shared SES reputation every Mac Tidar Mail user depends on.
+// protecting the shared SES reputation every Mac Tidar Mail user depends on. Its incoming mail still
+// arrives, and the API's 15-minute check emails the owner.
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import type { SNSEvent } from "aws-lambda";
@@ -41,8 +42,9 @@ export function createHandler(ddb: DynamoDBDocumentClient, table: string) {
     }));
     if ((Attributes?.[kind] ?? 0) < PAUSE_AT[kind]) return;
     try {
-      await ddb.send(new UpdateCommand({ TableName: table, Key: domainKey(domain), UpdateExpression: "SET #s = :s, suspendedFor = :a",
-        ConditionExpression: "#s = :active", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":s": "suspended", ":a": "abuse", ":active": "active" } }));
+      await ddb.send(new UpdateCommand({ TableName: table, Key: domainKey(domain), UpdateExpression: "SET #s = :s, suspendedFor = :a REMOVE pauseNoticedAt",
+        // Also over a DNS suspension, which lifts by itself: breaking the records must not avoid a pause.
+        ConditionExpression: "#s = :active OR suspendedFor = :dns", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":s": "suspended", ":a": "abuse", ":active": "active", ":dns": "dns" } }));
       console.log(JSON.stringify({ event: "domain-paused", kind }));
     } catch (err) {
       if ((err as Error).name !== "ConditionalCheckFailedException") throw err;

@@ -21,7 +21,7 @@ const ses = mockClient(SESv2Client);
 const s3 = mockClient(S3Client);
 
 let removed: string[];
-const users: UserAdmin = { invite: async () => {}, resendInvite: async () => {}, remove: async a => { removed.push(a); } };
+const users: UserAdmin = { invite: async () => "sub-new", resendInvite: async () => {}, remove: async a => { removed.push(a); } };
 const accounts: Record<string, { sub: string; email: string }> = {
   "ceo@zetca.pro": { sub: "sub-ceo", email: "ceo.backup@gmail.com" },
   "squat@zetca.pro": { sub: "sub-squat", email: "squat@gmail.com" },
@@ -64,7 +64,7 @@ function table(items: Record<string, unknown>) {
   ddb.on(GetCommand).callsFake(i => ({ Item: items[`${i.Key.pk}|${i.Key.sk}`] }));
   ddb.on(QueryCommand).callsFake(i => {
     const v = i.ExpressionAttributeValues ?? {};
-    if (v[":c"] === "CLAIMS") return { Items: Object.values(items).filter(x => (x as ClaimItem).type === "claim") };
+    if (v[":p"] === "CLAIMS") return { Items: Object.values(items).filter(x => (x as ClaimItem).type === "claim") };
     const prefix = v[":c"] ?? v[":s"];
     if (v[":p"] && prefix) return { Items: Object.entries(items).filter(([k]) => k.startsWith(`${v[":p"]}|${prefix}`)).map(([, x]) => x) };
     return { Items: [], Count: 0 };
@@ -148,11 +148,11 @@ describe("the 15-minute check", () => {
     });
     ddb.on(DeleteCommand).resolves({}); ddb.on(PutCommand).resolves({}); ddb.on(UpdateCommand).resolves({});
     ses.on(GetEmailIdentityCommand).resolves({ DkimAttributes: { Status: "PENDING" } });
-    expect(await api().checkAllClaims()).toEqual({ checked: 2, verified: 0, released: 1, reminded: 2, failed: 0 });
+    expect(await api().checkAllClaims()).toEqual({ checked: 2, verified: 0, released: 1, reminded: 2, failed: 0, skipped: 0 });
     expect(removed).toEqual(["ceo@zetca.pro"]);
     const mails = await Promise.all(ses.commandCalls(SendEmailCommand).map(c => sentEmail(c.args[0].input)));
     const subjects = mails.map(m => m.subject);
-    expect(subjects).toEqual(["zetca.pro was released", "late.com is waiting for its DNS records", "later.com will be released tomorrow"]);
+    expect([...subjects].sort()).toEqual(["late.com is waiting for its DNS records", "later.com will be released tomorrow", "zetca.pro was released"]);
     for (const m of mails) { expect(linksOnlyTo(m, ["mail.mactidar.com"])).toEqual([]); expect(m.text).toContain("will never ask for your password"); }
     expect(mails.find(m => m.subject === "late.com is waiting for its DNS records")!.html).toContain('href="https://mail.mactidar.com/business/"');
   });
@@ -216,7 +216,8 @@ describe("Business sign-up check (pre-sign-up trigger)", () => {
   it("accepts an address on an unverified company domain and records the sign-up", async () => {
     table({}); ddb.on(PutCommand).resolves({});
     await expect(auth()(pre("ceo@zetca.pro"))).resolves.toBeTruthy();
-    expect(ddb.commandCalls(PutCommand)[0]!.args[0].input.Item).toMatchObject({ pk: "DOMAIN#zetca.pro", sk: "SIGNUP#ceo@zetca.pro", type: "signup", expiresAt: expect.any(Number) });
+    expect(ddb.commandCalls(PutCommand)[0]!.args[0].input.Item).toMatchObject({ pk: "DOMAIN#zetca.pro", sk: "SIGNUP#ceo@zetca.pro", type: "signup", gsi2pk: "SIGNUPS" });
+    expect(ddb.commandCalls(PutCommand)[0]!.args[0].input.Item).not.toHaveProperty("expiresAt"); // it must outlive the account
   });
   it("refuses providers, malformed addresses, a backup email on the same domain and extra fields", async () => {
     table({}); ddb.on(PutCommand).resolves({});
@@ -280,16 +281,16 @@ describe("claim loopholes", () => {
     ];
     ddb.on(QueryCommand).callsFake(i => {
       const v = i.ExpressionAttributeValues ?? {};
-      if (v[":s"] === "SIGNUPS") return { Items: signups };
+      if (v[":p"] === "SIGNUPS") return { Items: signups };
       if (v[":p"] === "DOMAIN#zetca.pro" && v[":c"] === "CLAIM#") return { Items: [claim()] };
       return { Items: [] };
     });
     ddb.on(GetCommand).callsFake(i => ({ Item: i.Key.sk === "PERSON#me@team.com" ? { address: "me@team.com" } : undefined }));
     ddb.on(DeleteCommand).resolves({});
-    const r = await api().checkAllDomains();
+    const r = await api().cleanUp();
     expect(r.abandoned).toBe(1);
     expect(removed).toEqual(["ceo@gone.com"]);
-    expect(ddb.commandCalls(DeleteCommand).map(c => c.args[0].input.Key!.sk)).toEqual(["SIGNUP#ceo@gone.com", "SIGNUP#me@team.com"]);
+    expect(ddb.commandCalls(DeleteCommand).map(c => c.args[0].input.Key!.sk).sort()).toEqual(["SIGNUP#ceo@gone.com", "SIGNUP#me@team.com"]);
   });
 });
 

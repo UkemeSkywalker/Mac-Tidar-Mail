@@ -1,5 +1,5 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { BatchWriteCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { BatchWriteCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { DeleteObjectsCommand, ListObjectVersionsCommand, S3Client } from "@aws-sdk/client-s3";
 import { CreateEmailIdentityCommand, DeleteEmailIdentityCommand, GetEmailIdentityCommand, SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
 import { mockClient } from "aws-sdk-client-mock";
@@ -157,7 +157,7 @@ describe("connecting a domain", () => {
 
 describe("checking and removing", () => {
   it("goes active when DKIM and MX pass", async () => {
-    ddb.on(GetCommand).resolves({ Item: stored() }); ddb.on(PutCommand).resolves({});
+    ddb.on(GetCommand).resolves({ Item: stored() }); ddb.on(UpdateCommand).resolves({});
     ses.on(GetEmailIdentityCommand).resolves({ DkimAttributes: { Status: "SUCCESS" } });
     const r = await call("POST /v1/domains/{domain}/check", { domain: "zetca.pro" });
     expect(r.body).toMatchObject({ status: "active", checks: { dkim: true, mx: true, spf: true, dmarc: true } });
@@ -181,14 +181,14 @@ describe("daily check", () => {
   it("releases expired pending domains and suspends ones whose records disappeared, telling the owner", async () => {
     const old = new Date(Date.now() - 4 * 86400_000).toISOString();
     const domains = [stored({ domain: "stale.com", pk: "DOMAIN#stale.com", createdAt: old }), stored({ status: "active", verifiedAt: old })];
-    ddb.on(QueryCommand).callsFake(i => ({ Items: i.ExpressionAttributeValues[":d"] === "DOMAINS" ? domains : [] }));
-    ddb.on(DeleteCommand).resolves({}); ddb.on(PutCommand).resolves({});
+    ddb.on(QueryCommand).callsFake(i => ({ Items: i.ExpressionAttributeValues[":p"] === "DOMAINS" ? domains : [] }));
+    ddb.on(DeleteCommand).resolves({}); ddb.on(UpdateCommand).resolves({});
     ses.on(DeleteEmailIdentityCommand).resolves({}); ses.on(SendEmailCommand).resolves({});
     ses.on(GetEmailIdentityCommand).resolves({ DkimAttributes: { Status: "SUCCESS" } });
     zone = { ...goodZone, mx: {} };
-    expect(await api().checkAllDomains()).toEqual({ checked: 1, released: 1, suspended: 1, restored: 0, failed: 0, purged: 0, abandoned: 0 });
+    expect(await api().checkAllDomains()).toEqual({ checked: 1, released: 1, suspended: 1, restored: 0, failed: 0, skipped: 0 });
     expect(ses.commandCalls(DeleteEmailIdentityCommand)[0]!.args[0].input.EmailIdentity).toBe("stale.com");
-    expect(ddb.commandCalls(PutCommand)[0]!.args[0].input.Item).toMatchObject({ domain: "zetca.pro", status: "suspended", suspendedFor: "dns" });
+    expect(ddb.commandCalls(UpdateCommand).find(c => c.args[0].input.ExpressionAttributeValues![":next"])!.args[0].input).toMatchObject({ Key: { pk: "DOMAIN#zetca.pro", sk: "META" }, ExpressionAttributeValues: { ":next": "suspended", ":for": "dns", ":was": "active" } });
     const mail = ses.commandCalls(SendEmailCommand)[0]!.args[0].input;
     expect(mail.Destination?.ToAddresses).toEqual(["ada.backup@gmail.com"]);
     const m = await sentEmail(mail);
@@ -206,7 +206,7 @@ describe("removed people's mailboxes", () => {
     });
     ddb.on(BatchWriteCommand).resolves({}); ddb.on(DeleteCommand).resolves({});
     s3.on(ListObjectVersionsCommand).resolves({ Versions: [{ Key: "msg/ana@zetca.pro/1.pgp", VersionId: "v1" }] }); s3.on(DeleteObjectsCommand).resolves({});
-    expect((await api().checkAllDomains()).purged).toBe(1);
+    expect(await api().cleanUp()).toMatchObject({ purged: 1, failed: 0 });
     expect(ddb.commandCalls(BatchWriteCommand)[0]!.args[0].input.RequestItems!.t).toHaveLength(2);
     expect(s3.commandCalls(ListObjectVersionsCommand).map(c => c.args[0].input.Prefix)).toEqual(["msg/ana@zetca.pro/", "att/ana@zetca.pro/"]);
     expect(ddb.commandCalls(DeleteCommand).map(c => c.args[0].input.Key)).toEqual([{ pk: "OWNER#sub-ana", sk: "CLAIM" }, { pk: "PURGE#ana@zetca.pro", sk: "PURGE" }]);
