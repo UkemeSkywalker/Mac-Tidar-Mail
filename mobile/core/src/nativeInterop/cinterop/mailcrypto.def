@@ -1,0 +1,19 @@
+language = Objective-C
+modules = Mailcrypto
+package = mailcrypto
+---
+// Kotlin can't import C functions that report failure through an NSError**, so each one is wrapped
+// here to put the error into a list instead.
+#import <Foundation/Foundation.h>
+@import Mailcrypto;
+
+#define MC(result, call) NSError *e = nil; result r = call; if (e) [errors addObject:e]; return r;
+
+static MailcryptoPrivateKey *mcGenerate(NSString *name, NSString *address, NSMutableArray *errors) { MC(MailcryptoPrivateKey *, MailcryptoGenerateKey(name, address, &e)) }
+static MailcryptoPrivateKey *mcUnlock(NSString *armored, NSString *passphrase, NSMutableArray *errors) { MC(MailcryptoPrivateKey *, MailcryptoUnlockKey(armored, passphrase, &e)) }
+static MailcryptoPrivateKey *mcImport(NSData *data, NSMutableArray *errors) { MC(MailcryptoPrivateKey *, MailcryptoImportKey(data, &e)) }
+static MailcryptoPublicKey *mcReadPublic(NSString *armored, NSMutableArray *errors) { MC(MailcryptoPublicKey *, MailcryptoReadPublicKey(armored, &e)) }
+static NSData *mcEncrypt(NSData *data, MailcryptoPublicKeys *to, MailcryptoPrivateKey *signer, NSMutableArray *errors) { MC(NSData *, MailcryptoEncrypt(data, to, signer, &e)) }
+static NSString *mcEncryptArmored(NSData *data, MailcryptoPublicKeys *to, MailcryptoPrivateKey *signer, NSMutableArray *errors) { MC(NSString *, MailcryptoEncryptArmored(data, to, signer, &e)) }
+static MailcryptoDecrypted *mcDecrypt(NSData *message, MailcryptoPrivateKeys *keys, MailcryptoPublicKeys *senders, NSMutableArray *errors) { MC(MailcryptoDecrypted *, MailcryptoDecrypt(message, keys, senders, &e)) }
+static MailcryptoDecrypted *mcDecryptArmored(NSString *message, MailcryptoPrivateKeys *keys, MailcryptoPublicKeys *senders, NSMutableArray *errors) { MC(MailcryptoDecrypted *, MailcryptoDecryptArmored(message, keys, senders, &e)) }
