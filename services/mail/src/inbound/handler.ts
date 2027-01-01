@@ -35,9 +35,10 @@ const refList = (refs?: string | string[], inReplyTo?: string) =>
   [...new Set([...(Array.isArray(refs) ? refs : refs ? refs.split(/\s+/) : []), ...(inReplyTo ? [inReplyTo] : [])].filter(Boolean))].slice(-50);
 
 export function createHandler({ s3, kms, ddb, config, log = e => console.log(JSON.stringify(e)) }: InboundDeps) {
-  // Mac Tidar's domains plus every active customer domain.
+  // Mac Tidar's domains plus every verified customer domain. A paused one still receives: its raw
+  // mail is deleted below, so leaving it out would lose the message without a bounce.
   const directory = domainDirectory(ddb, config.table, config.localDomains);
-  const ours = async (domain: string) => config.receivingDomains.includes(domain) || await directory.isLocal(domain);
+  const ours = async (domain: string) => config.receivingDomains.includes(domain) || await directory.receives(domain);
   async function processRecord(record: SESEventRecord) {
     const { mail, receipt } = record.ses;
     const sesId = mail.messageId;
@@ -60,14 +61,14 @@ export function createHandler({ s3, kms, ddb, config, log = e => console.log(JSO
       };
       // A sender on one of our domains must pass DMARC, or it's spoofing; that includes customer domains.
       const fromDomain = domainOf(fromAddress);
-      const disposition = decide(verdicts, fromAddress, await directory.isLocal(fromDomain) ? [...config.localDomains, fromDomain] : config.localDomains);
+      const disposition = decide(verdicts, fromAddress, await directory.receives(fromDomain) ? [...config.localDomains, fromDomain] : config.localDomains);
       if (disposition.action === "drop") {
         await deleteRaw();
         log({ event: "dropped", sesId, reason: disposition.reason });
         return;
       }
 
-      // SES accepts mail for every verified domain; only deliver to ours that are active.
+      // SES accepts mail for every verified domain; only deliver to ours that were verified.
       const candidates = [...new Set(receipt.recipients.map(normalizeAddress))];
       const recipients = (await Promise.all(candidates.map(async r => (await ours(domainOf(r))) ? r : null))).filter((r): r is string => !!r);
       const receiptTime = receipt.timestamp ?? mail.timestamp;

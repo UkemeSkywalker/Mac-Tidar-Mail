@@ -13,7 +13,7 @@ import type { CustomMessageTriggerEvent, PreSignUpTriggerEvent } from "aws-lambd
 import { parseAddress, parseLocalPart, reservationKey, validateBusinessProfile, validateProfile, type Reservation } from "../shared/accounts";
 import { mailboxPk, META_SK } from "../shared/table";
 import { renderEmail, type EmailBrand, type EmailContent } from "../shared/email";
-import { ALL_SIGNUPS, CLAIM_PREFIX, domainKey, isDisplaceable, MAX_CLAIMS_PER_DOMAIN, MAX_SIGNUPS_PER_EMAIL, parseDomain, signupsByEmail, type ClaimItem, PENDING_DOMAIN_DAYS, personKey, signupKey, type DomainItem, type SignupItem } from "../shared/domains";
+import { ALL_SIGNUPS, CLAIM_PREFIX, domainKey, isDisplaceable, MAX_CLAIMS_PER_DOMAIN, MAX_SIGNUPS_PER_EMAIL, parseDomain, signupsByEmail, type ClaimItem, personKey, signupKey, type DomainItem, type SignupItem } from "../shared/domains";
 
 export interface AuthConfig { table: string; signupDomain: string; localDomains: string[]; /** Where published company logos are served (CloudFront). */ brandUrl?: string }
 export interface AuthDeps { ddb: DynamoDBDocumentClient; cognito: CognitoIdentityProviderClient; config: AuthConfig; now?: () => Date }
@@ -75,7 +75,7 @@ export function createHandler({ ddb, cognito, config, now = () => new Date() }: 
     const byEmail = await ddb.send(new QueryCommand({ TableName: config.table, IndexName: "gsi1", KeyConditionExpression: "gsi1pk = :e", ExpressionAttributeValues: { ":e": signupsByEmail(email) }, Select: "COUNT" }));
     if ((byEmail?.Count ?? 0) >= MAX_SIGNUPS_PER_EMAIL) throw new Error(`This backup email is already used for ${MAX_SIGNUPS_PER_EMAIL} business sign-ups in progress. Finish or cancel one first.`);
     const at2 = now();
-    const signup: SignupItem = { ...signupKey(domain, address), type: "signup", address, createdAt: at2.toISOString(), expiresAt: Math.floor(at2.getTime() / 1000) + (PENDING_DOMAIN_DAYS + 4) * 86400,
+    const signup: SignupItem = { ...signupKey(domain, address), type: "signup", address, createdAt: at2.toISOString(),
       email, gsi1pk: signupsByEmail(email), gsi1sk: address, gsi2pk: ALL_SIGNUPS, gsi2sk: at2.toISOString() };
     await ddb.send(new PutCommand({ TableName: config.table, Item: signup }));
     console.log(JSON.stringify({ event: "pre-sign-up-business-ok" }));
@@ -109,19 +109,20 @@ export function createHandler({ ddb, cognito, config, now = () => new Date() }: 
     // A logo only from our own CDN, with a key we generated (logos/<domain>/<hex>.<ext>).
     const logo = company && config.brandUrl && company.logoKey && /^logos\/[a-z0-9.-]+\/[0-9a-f]{24}\.(png|jpg|webp)$/.test(company.logoKey) ? `${config.brandUrl}/${company.logoKey}` : undefined;
     const brand: EmailBrand = company ? { name: company.displayName, tagline: "on Mac Tidar Mail", logo } : { name: "Mac Tidar Mail", tagline: "End-to-end encrypted email", logo: `https://mail.${config.signupDomain}/brand/mark-email.png` };
-    // Where people sign in: the company's own web address once it's live, otherwise ours.
+    // Invites go to people who don't know us yet, so they only ever link to our own address: a
+    // company's web address is on its own DNS, which it can point anywhere after we checked it.
     const ourHost = `mail.${config.signupDomain}`;
-    const signInHost = company?.webHost?.status === "active" ? company.webHost.host : ourHost;
     let subject: string, content: EmailContent;
     switch (event.triggerSource) {
       case "CustomMessage_AdminCreateUser": {
-        const name = company?.displayName ?? domain;
-        subject = `You’ve been added to ${name}’s email`;
+        // The owner picks the company name; the domain is the part we verified, so it always shows.
+        const name = company?.displayName ?? domain, who = company ? `${name} (${domain})` : domain;
+        subject = `Your ${domain} email address on Mac Tidar Mail`;
         content = {
-          preview: `${name} has given you an email address on Mac Tidar Mail.`, title: `Your ${name} email is ready`,
-          body: [`**${name}** has given you an email address on Mac Tidar Mail. Sign in within 3 days with this temporary password, then choose your own.`],
+          preview: `${who} has given you an email address on Mac Tidar Mail.`, title: `Your ${domain} email is ready`,
+          body: [`**${who}** has given you an email address on Mac Tidar Mail. Sign in within 3 days with this temporary password, then choose your own.`],
           highlight: { label: "Your address", value: usernameParameter ?? "{username}" }, code: codeParameter,
-          button: { label: `Sign in at ${signInHost}`, url: `https://${signInHost}/app/` },
+          button: { label: `Sign in at ${ourHost}`, url: `https://${ourHost}/app/` },
           after: [`Only you will know your new password: your mail is encrypted with a key made from it, so nobody else can read it, not ${name} and not Mac Tidar.`,
             "This email is your backup address. It's only used to reset your password; you can't sign in with it. If you weren't expecting this, you can ignore it."],
         };
@@ -147,7 +148,7 @@ export function createHandler({ ddb, cognito, config, now = () => new Date() }: 
     }
     event.response.emailSubject = subject;
     // Only the invite carries a button; code emails don't (a code is all you need on the page you have open).
-    event.response.emailMessage = renderEmail(brand, content, { linkHosts: [ourHost, signInHost] }).html;
+    event.response.emailMessage = renderEmail(brand, content, { linkHosts: [ourHost] }).html;
     return event;
   }
 

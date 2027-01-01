@@ -21,7 +21,7 @@ import { draftSk, folderGsi1, mailboxPk, META_SK, ownerGsi1, SETTINGS_SK, type D
 import { Conflict as SendConflict, sendMessage } from "./send";
 import { validateSend } from "./send-validate";
 import { displayNameOf, NEW_MAILBOX_DAILY_LIMIT, parseAddress, parseBackupEmail, parseLocalPart, parseName, reservationKey, type Reservation } from "../shared/accounts";
-import { ALL_CLAIMS, ALL_DOMAINS, ALL_SIGNUPS, isDisplaceable, OPTIONAL_CHECKS, signupKey, ALL_PURGES, CLAIM_PREFIX, checkDns, checkOwnership, claimKey, DOMAIN_DAILY_RECIPIENT_LIMIT, dnsRecords, domainDirectory, domainKey, domainsGsi1, evaluate, isReady, LOGO_TYPES, logoPrefix, MAX_CLAIMS_PER_DOMAIN, MAX_DOMAINS_PER_ACCOUNT, MAX_LOGO_BYTES, MAX_PEOPLE_PER_DOMAIN, NO_CLAIM_CHECKS, ownershipRecord, ownsAddressOn, parseDisplayName, parseDomain, pendingExpiry, PERSON_PREFIX, personKey, purgeKey, REMIND_AFTER_MS, SIGNUP_PREFIX, uploadPrefix, WARN_AFTER_MS, type ClaimChecks, type ClaimItem, type DnsRecord, type DomainItem, type PersonItem, type PurgeItem, type Resolver, type SignupItem } from "../shared/domains";
+import { ALL_CLAIMS, ALL_DOMAINS, ALL_SIGNUPS, isDisplaceable, OPTIONAL_CHECKS, signupKey, ALL_PURGES, CLAIM_PREFIX, checkDns, checkOwnership, claimKey, DOMAIN_DAILY_RECIPIENT_LIMIT, dnsRecords, domainDirectory, domainKey, domainsGsi1, evaluate, isReady, LOGO_TYPES, logoPrefix, MAX_CLAIMS_PER_DOMAIN, MAX_DOMAINS_PER_ACCOUNT, MAX_INVITES_PER_DAY, MAX_LOGO_BYTES, MAX_PEOPLE_PER_DOMAIN, NO_CLAIM_CHECKS, ownershipRecord, ownsAddressOn, parseDisplayName, parseDomain, pendingExpiry, PERSON_PREFIX, personKey, purgeKey, REMIND_AFTER_MS, SIGNUP_PREFIX, uploadPrefix, WARN_AFTER_MS, type ClaimChecks, type ClaimItem, type DnsRecord, type DomainItem, type PersonItem, type PurgeItem, type Resolver, type SignupItem } from "../shared/domains";
 import { BadRequest, FOLDERS, validateKeyState, validatePatch, validateSettings, validateSks } from "./validate";
 
 /** Sessions per account; each signed-in browser holds one. */
@@ -44,8 +44,8 @@ export interface ApiConfig {
 export interface AccountInfo { sub: string; email: string; emailVerified: boolean; givenName: string; familyName: string }
 /** Creating and removing accounts for people on customer domains (Cognito admin API). */
 export interface UserAdmin {
-  /** Creates the account and has Cognito email an invite with a temporary password. */
-  invite(address: string, p: { email: string; givenName: string; familyName: string }): Promise<void>;
+  /** Creates the account, has Cognito email an invite with a temporary password, and returns the account's ID (sub). */
+  invite(address: string, p: { email: string; givenName: string; familyName: string }): Promise<string>;
   /** Sends the invite again; only works until they first sign in. */
   resendInvite(address: string, email: string): Promise<void>;
   remove(address: string): Promise<void>;
@@ -64,7 +64,11 @@ export interface ApiDeps {
   presignPost?: (s3: S3Client, p: { bucket: string; key: string; contentType: string }) => Promise<{ url: string; fields: Record<string, string> }>;
 }
 type Event = APIGatewayProxyEventV2WithJWTAuthorizer;
-type ScheduledTask = { task: "check-domains" | "check-claims" };
+/** Domains the scheduled tasks work on at once. */
+const TASK_WORKERS = 5;
+/** How long a scheduled task may keep starting work when its caller doesn't say. */
+const TASK_MS = 20_000;
+type ScheduledTask = { task: "check-domains" | "check-claims" | "clean-up" };
 type Result = APIGatewayProxyStructuredResultV2;
 
 class NotFound extends Error {}
@@ -127,16 +131,38 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     return d;
   }
 
-  /** Re-checks a domain's DNS and SES status and saves the result. */
+  /**
+   * Re-checks a domain's DNS and SES status and saves the result. The lookups can take a while (the
+   * owner's own nameservers answer them), so only what was checked is written, and only if the status
+   * is still the one it was judged from: a pause that arrives meanwhile always stands.
+   */
   async function refreshDomain(d: DomainItem): Promise<DomainItem> {
     const identity = await ses.send(new GetEmailIdentityCommand({ EmailIdentity: d.domain }));
     const checks = await checkDns(d.domain, identity.DkimAttributes?.Status === "SUCCESS", config.region, await resolverFor(d.domain), d.dkimTokens, webHosts?.routingEndpoint);
     const now = new Date();
     const next: DomainItem = { ...d, ...evaluate(d, checks, now), checks, checkedAt: now.toISOString() };
     if (next.status !== "suspended") delete next.suspendedFor;
-    await ddb.send(new PutCommand({ TableName: T, Item: next, ConditionExpression: "ownerSub = :s", ExpressionAttributeValues: { ":s": d.ownerSub } }));
+    let saved: DomainItem | undefined;
+    try {
+      saved = (await ddb.send(new UpdateCommand({
+        TableName: T, Key: domainKey(d.domain),
+        UpdateExpression: `SET #s = :next, checks = :checks, checkedAt = :at${next.verifiedAt ? ", verifiedAt = :verified" : ""}${next.suspendedFor ? ", suspendedFor = :for" : " REMOVE suspendedFor"}`,
+        ConditionExpression: `ownerSub = :owner AND #s = :was AND ${d.suspendedFor ? "suspendedFor = :wasFor" : "attribute_not_exists(suspendedFor)"}`,
+        ExpressionAttributeNames: { "#s": "status" },
+        ExpressionAttributeValues: { ":next": next.status, ":checks": checks, ":at": next.checkedAt, ":owner": d.ownerSub, ":was": d.status,
+          ...(next.verifiedAt ? { ":verified": next.verifiedAt } : {}), ...(next.suspendedFor ? { ":for": next.suspendedFor } : {}), ...(d.suspendedFor ? { ":wasFor": d.suspendedFor } : {}) },
+        ReturnValues: "ALL_NEW",
+      }))).Attributes as DomainItem | undefined;
+    } catch (e) {
+      if (!(e instanceof ConditionalCheckFailedException)) throw e;
+      // Its status changed during the check: that one stands, and the next check starts from it.
+      const { Item } = await ddb.send(new GetCommand({ TableName: T, Key: domainKey(d.domain), ConsistentRead: true }));
+      const current = Item as DomainItem | undefined;
+      if (!current || current.ownerSub !== d.ownerSub) throw new NotFound();
+      return current;
+    }
     if (next.status !== d.status) console.log(JSON.stringify({ event: "domain-status", from: d.status, to: next.status }));
-    return next;
+    return saved ?? next;
   }
 
   async function removeDomainIdentity(domain: string) {
@@ -190,6 +216,18 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
   async function noticeOwner(d: DomainItem, subject: string, title: string, line: string) {
     await notify(d.ownerAddress, subject, { preview: line, title, body: [line], facts: [["Domain", d.domain]], button: toSetup,
       after: ["The setup page shows which DNS records need fixing, with a Verify now button."] }, brandOf(d));
+  }
+
+  /** Tells the owner, once per pause, that complaints or bounces stopped their domain's sending. */
+  async function noticePause(d: DomainItem) {
+    if (d.status !== "suspended" || d.suspendedFor !== "abuse" || d.pauseNoticedAt) return;
+    await notify(d.ownerAddress, `Sending from ${d.domain} is paused`, {
+      preview: `Nobody on ${d.domain} can send mail right now.`, title: `Sending from ${d.domain} is paused`,
+      body: [`Too many messages from **${d.domain}** bounced or were marked as spam in one day, so nobody on it can send for now. **Mail sent to you still arrives.**`],
+      facts: [["Domain", d.domain]], button: toSetup,
+      after: ["Check whether someone on your team has been sending to old or bought lists, or whether an account has been misused. Sending doesn't start again by itself: contact us to sort it out."],
+    }, brandOf(d));
+    await ddb.send(new UpdateCommand({ TableName: T, Key: domainKey(d.domain), UpdateExpression: "SET pauseNoticedAt = :t", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": new Date().toISOString() } }));
   }
 
   const PURPOSE_LABEL: Record<string, string> = { Ownership: "Ownership", DKIM: "DKIM", MX: "Mail delivery", SPF: "SPF", DMARC: "DMARC", "Web address": "Web address (optional)" };
@@ -262,6 +300,12 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       await users.remove(c.ownerAddress);
       await ddb.send(new DeleteCommand({ TableName: T, Key: signupKey(c.domain, c.ownerAddress) }));
     }
+    // A cancelled setup keeps the account, so its sign-up record must exist: that's how the daily task
+    // (or whoever verifies the domain) finds the account and removes it if it never connects the domain.
+    if (reason === "cancelled" && ownsAddressOn(c.ownerAddress, c.domain)) {
+      const signup: SignupItem = { ...signupKey(c.domain, c.ownerAddress), type: "signup", address: c.ownerAddress, createdAt: c.createdAt, gsi2pk: ALL_SIGNUPS, gsi2sk: c.createdAt };
+      await ddb.send(new PutCommand({ TableName: T, Item: signup, ConditionExpression: "attribute_not_exists(pk)" })).catch(e => { if (!(e instanceof ConditionalCheckFailedException)) throw e; });
+    }
     console.log(JSON.stringify({ event: "claim-released", reason }));
   }
 
@@ -282,7 +326,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       const acct = await account(c.ownerAddress);
       if (acct) {
         const owner: PersonItem = { ...personKey(c.domain, c.ownerAddress), type: "person", address: c.ownerAddress, domain: c.domain, givenName: acct.givenName || c.displayName,
-          familyName: acct.familyName, backupEmail: acct.email, status: "invited", createdAt: now };
+          familyName: acct.familyName, backupEmail: acct.email, status: "invited", createdAt: now, sub: acct.sub };
         items.push({ Put: { TableName: T, Item: owner, ConditionExpression: "attribute_not_exists(pk)" } });
       }
     }
@@ -313,11 +357,18 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
 
   /** Business sign-ups on a domain someone else just won: their accounts go (people already added stay). */
   async function removeOtherSignups(domain: string, winner: string) {
-    const { Items = [] } = await ddb.send(new QueryCommand({ TableName: T, KeyConditionExpression: "pk = :p AND begins_with(sk, :s)", ExpressionAttributeValues: { ":p": domainKey(domain).pk, ":s": SIGNUP_PREFIX } }));
-    for (const x of Items as SignupItem[]) {
-      if (x.address !== winner && users) await users.remove(x.address).catch(e => console.error(JSON.stringify({ event: "signup-remove-failed", name: (e as Error).name })));
-      await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk } }));
-    }
+    let start: Record<string, unknown> | undefined;
+    do {
+      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, KeyConditionExpression: "pk = :p AND begins_with(sk, :s)", ExpressionAttributeValues: { ":p": domainKey(domain).pk, ":s": SIGNUP_PREFIX }, ExclusiveStartKey: start }));
+      for (const x of (page.Items ?? []) as SignupItem[]) {
+        // The record goes only once its account has: if removing fails, the daily task tries again.
+        try {
+          if (x.address !== winner && users) await users.remove(x.address);
+          await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk } }));
+        } catch (e) { console.error(JSON.stringify({ event: "signup-remove-failed", name: (e as Error).name })); }
+      }
+      start = page.LastEvaluatedKey;
+    } while (start);
   }
 
   /** Re-checks a claim; returns the domain if this check verified it. */
@@ -337,62 +388,88 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     return { claim: next };
   }
 
-  /** Every 15 minutes: check pending claims, remind their owners, release the ones never verified. */
-  async function checkAllClaims() {
-    const counts = { checked: 0, verified: 0, released: 0, reminded: 0, failed: 0 };
+  /** Everything in one of the gsi2 partitions the scheduled tasks work through. */
+  async function listAll<I>(partition: string): Promise<I[]> {
+    const out: I[] = [];
     let start: Record<string, unknown> | undefined;
     do {
-      const page = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :c", ExpressionAttributeValues: { ":c": ALL_CLAIMS }, ExclusiveStartKey: start }));
-      for (const c of (page.Items ?? []) as ClaimItem[]) {
-        try {
-          const age = Date.now() - Date.parse(c.createdAt);
-          if (pendingExpiry(c.createdAt).getTime() <= Date.now()) { await releaseClaim(c, "expired"); counts.released++; continue; }
-          const r = await refreshClaim(c);
-          counts.checked++;
-          if ("domain" in r) { counts.verified++; continue; }
-          if (!("claim" in r)) continue;
-          const now = new Date().toISOString(), missing = emailRecords(missingRecords(r.claim));
-          if (age >= WARN_AFTER_MS && !c.warnedAt) {
-            await notify(c.ownerAddress, `${c.domain} will be released tomorrow`, {
-              preview: `${c.domain} still isn't verified.`, title: `${c.domain} will be released tomorrow`,
-              body: [`**${c.domain}** still isn't verified. If it isn't by **${until(pendingExpiry(c.createdAt).toISOString())}**, it's released${ownsAddressOn(c.ownerAddress, c.domain) ? " along with your sign-up" : ""}.`,
-                missing.length ? "These records still aren't there:" : "Your records are in place; Amazon is still confirming the DKIM records."],
-              records: missing, button: toSetup, after: ["The setup page has the exact records and a Verify now button."],
-            }, brandOf(r.claim));
-            await ddb.send(new UpdateCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub), UpdateExpression: "SET warnedAt = :t, remindedAt = if_not_exists(remindedAt, :t)", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": now } }));
-            counts.reminded++;
-          } else if (age >= REMIND_AFTER_MS && !c.remindedAt) {
-            await notify(c.ownerAddress, `${c.domain} is waiting for its DNS records`, {
-              preview: `A few DNS records for ${c.domain} aren't there yet.`, title: `${c.domain} is waiting for its DNS records`,
-              body: [missing.length ? `We check **${c.domain}** every 15 minutes, and these records aren't there yet:` : `Your records for **${c.domain}** are in place; Amazon is still confirming the DKIM records. We'll email you the moment it's verified.`],
-              records: missing, button: toSetup, after: ["The setup page has the exact records and a Verify now button."],
-            }, brandOf(r.claim));
-            await ddb.send(new UpdateCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub), UpdateExpression: "SET remindedAt = :t", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": now } }));
-            counts.reminded++;
-          }
-        } catch (e) {
-          counts.failed++;
-          console.error(JSON.stringify({ event: "claim-check-failed", name: (e as Error).name }));
-        }
-      }
+      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :p", ExpressionAttributeValues: { ":p": partition }, ExclusiveStartKey: start }));
+      out.push(...(page.Items ?? []) as I[]);
       start = page.LastEvaluatedKey;
     } while (start);
-    // Verified domains whose web address is being set up: follow it here too, so its "ready" email
-    // arrives within minutes instead of at the next daily check.
-    start = undefined;
-    do {
-      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :d", ExpressionAttributeValues: { ":d": ALL_DOMAINS }, ExclusiveStartKey: start }));
-      for (const d of (page.Items ?? []) as DomainItem[]) {
-        if (!d.webHost || d.webHost.status === "active") continue;
-        try { await refreshWebHost(d); } catch (e) { counts.failed++; console.error(JSON.stringify({ event: "web-host-check-failed", name: (e as Error).name, message: (e as Error).message?.slice(0, 300) })); }
+    return out;
+  }
+
+  /**
+   * Works through `items` a few at a time, so one that's slow or fails doesn't hold up the rest, and
+   * starts nothing after `stopAt`, so the task ends by itself instead of being cut off.
+   */
+  async function eachItem<I>(items: I[], stopAt: number, failedEvent: string, work: (item: I) => Promise<unknown>): Promise<{ failed: number; skipped: number }> {
+    let next = 0, failed = 0;
+    await Promise.all(Array.from({ length: TASK_WORKERS }, async () => {
+      while (next < items.length && Date.now() < stopAt) {
+        const item = items[next++]!;
+        try { await work(item); }
+        catch (e) { failed++; console.error(JSON.stringify({ event: failedEvent, name: (e as Error).name, ...((e as { $metadata?: unknown }).$metadata !== undefined ? { message: (e as Error).message?.slice(0, 300) } : {}) })); }
       }
-      start = page.LastEvaluatedKey;
-    } while (start);
+    }));
+    return { failed, skipped: items.length - next };
+  }
+
+  /** The order to check in: longest waiting first, and ones whose last check didn't finish after all the others. */
+  function checkOrder<I extends { createdAt: string; checkedAt?: string; triedAt?: string }>(items: I[]): I[] {
+    const unfinished = (x: I) => x.triedAt && (x.checkedAt ?? "") < x.triedAt ? 1 : 0, last = (x: I) => x.triedAt ?? x.checkedAt ?? "";
+    return [...items].sort((a, b) => unfinished(a) - unfinished(b) || last(a).localeCompare(last(b)) || a.createdAt.localeCompare(b.createdAt));
+  }
+  /** Notes that a check is starting. False when the item has gone. */
+  async function markTried(x: DomainItem | ClaimItem): Promise<boolean> {
+    x.triedAt = new Date().toISOString();
+    try { await ddb.send(new UpdateCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk }, UpdateExpression: "SET triedAt = :t", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": x.triedAt } })); return true; }
+    catch (e) { if (e instanceof ConditionalCheckFailedException) return false; throw e; }
+  }
+
+  /** Every 15 minutes: check pending claims, remind their owners, release the ones never verified. */
+  async function checkAllClaims(stopAt = Date.now() + TASK_MS) {
+    const counts = { checked: 0, verified: 0, released: 0, reminded: 0, failed: 0, skipped: 0 };
+    const tally = (r: { failed: number; skipped: number }) => { counts.failed += r.failed; counts.skipped += r.skipped; };
+    // First what needs no DNS lookups: telling owners about a pause, and verified domains whose web
+    // address is being set up, so its "ready" email arrives within minutes instead of at the daily check.
+    const domains = await listAll<DomainItem>(ALL_DOMAINS);
+    tally(await eachItem(domains, stopAt, "pause-notice-failed", noticePause));
+    tally(await eachItem(domains.filter(d => d.webHost && d.webHost.status !== "active"), stopAt, "web-host-check-failed", refreshWebHost));
+    const claims = await listAll<ClaimItem>(ALL_CLAIMS), expired = (c: ClaimItem) => pendingExpiry(c.createdAt).getTime() <= Date.now();
+    tally(await eachItem(claims.filter(expired), stopAt, "claim-check-failed", async c => { await releaseClaim(c, "expired"); counts.released++; }));
+    tally(await eachItem(checkOrder(claims.filter(c => !expired(c))), stopAt, "claim-check-failed", async c => {
+      const age = Date.now() - Date.parse(c.createdAt);
+      if (!(await markTried(c))) return;
+      const r = await refreshClaim(c);
+      counts.checked++;
+      if ("domain" in r) { counts.verified++; return; }
+      if (!("claim" in r)) return;
+      const now = new Date().toISOString(), missing = emailRecords(missingRecords(r.claim));
+      if (age >= WARN_AFTER_MS && !c.warnedAt) {
+        await notify(c.ownerAddress, `${c.domain} will be released tomorrow`, {
+          preview: `${c.domain} still isn't verified.`, title: `${c.domain} will be released tomorrow`,
+          body: [`**${c.domain}** still isn't verified. If it isn't by **${until(pendingExpiry(c.createdAt).toISOString())}**, it's released${ownsAddressOn(c.ownerAddress, c.domain) ? " along with your sign-up" : ""}.`,
+            missing.length ? "These records still aren't there:" : "Your records are in place; Amazon is still confirming the DKIM records."],
+          records: missing, button: toSetup, after: ["The setup page has the exact records and a Verify now button."],
+        }, brandOf(r.claim));
+        await ddb.send(new UpdateCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub), UpdateExpression: "SET warnedAt = :t, remindedAt = if_not_exists(remindedAt, :t)", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": now } }));
+        counts.reminded++;
+      } else if (age >= REMIND_AFTER_MS && !c.remindedAt) {
+        await notify(c.ownerAddress, `${c.domain} is waiting for its DNS records`, {
+          preview: `A few DNS records for ${c.domain} aren't there yet.`, title: `${c.domain} is waiting for its DNS records`,
+          body: [missing.length ? `We check **${c.domain}** every 15 minutes, and these records aren't there yet:` : `Your records for **${c.domain}** are in place; Amazon is still confirming the DKIM records. We'll email you the moment it's verified.`],
+          records: missing, button: toSetup, after: ["The setup page has the exact records and a Verify now button."],
+        }, brandOf(r.claim));
+        await ddb.send(new UpdateCommand({ TableName: T, Key: claimKey(c.domain, c.ownerSub), UpdateExpression: "SET remindedAt = :t", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeValues: { ":t": now } }));
+        counts.reminded++;
+      }
+    }));
     console.log(JSON.stringify({ event: "claims-checked", ...counts }));
     return counts;
   }
 
-  /** Daily: release domains never verified, and re-check the rest (DNS can change at any time). */
   /** Re-checks a company's mail.<domain>: its CNAME (on the domain's own nameservers) and CloudFront's side. */
   /**
    * The company's own web address, mail.<domain>: set up automatically once the domain is verified
@@ -440,77 +517,60 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     await ddb.send(new PutCommand({ TableName: T, Item: purge }));
   }
 
-  async function checkAllDomains() {
-    let start: Record<string, unknown> | undefined;
-    const counts = { checked: 0, released: 0, suspended: 0, restored: 0, failed: 0 };
-    do {
-      const page = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :d", ExpressionAttributeValues: { ":d": ALL_DOMAINS }, ExclusiveStartKey: start }));
-      for (const d of (page.Items ?? []) as DomainItem[]) {
-        try {
-          if (d.status === "pending" && pendingExpiry(d.createdAt).getTime() <= Date.now()) {
-            await removeDomainIdentity(d.domain);
-            await ddb.send(new DeleteCommand({ TableName: T, Key: domainKey(d.domain), ConditionExpression: "#s = :p", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":p": "pending" } }));
-            counts.released++;
-            continue;
-          }
-          const refreshed = await refreshDomain(d);
-          // The web address is a side feature: its check failing must not stop the domain's own.
-          const next = await refreshWebHost(refreshed).catch(e => { console.error(JSON.stringify({ event: "web-host-check-failed", name: (e as Error).name, message: (e as Error).message?.slice(0, 300) })); return refreshed; });
-          counts.checked++;
-          if (d.status === "active" && next.status === "suspended") {
-            counts.suspended++;
-            await noticeOwner(next, "Your domain stopped working with Mac Tidar Mail", `${d.domain} stopped working`, `Mail for ${d.domain} has stopped working because its DNS records for Mac Tidar Mail (DKIM or MX) are missing or changed. Mail sent to it may bounce until they're fixed; it starts working again by itself once they are.`);
-          } else if (d.status === "suspended" && next.status === "active") {
-            counts.restored++;
-            await noticeOwner(next, "Your domain is working again", `${d.domain} is working again`, `The DNS records for ${d.domain} are correct again, so its mail is working with Mac Tidar Mail.`);
-          }
-        } catch (e) {
-          counts.failed++;
-          console.error(JSON.stringify({ event: "domain-check-failed", name: (e as Error).name }));
-        }
+  /** Daily: re-check every verified domain (DNS can change at any time), telling owners when one stops or starts working. */
+  async function checkAllDomains(stopAt = Date.now() + TASK_MS) {
+    const counts = { checked: 0, released: 0, suspended: 0, restored: 0 };
+    const r = await eachItem(checkOrder(await listAll<DomainItem>(ALL_DOMAINS)), stopAt, "domain-check-failed", async d => {
+      if (d.status === "pending" && pendingExpiry(d.createdAt).getTime() <= Date.now()) {
+        await removeDomainIdentity(d.domain);
+        await ddb.send(new DeleteCommand({ TableName: T, Key: domainKey(d.domain), ConditionExpression: "#s = :p", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":p": "pending" } }));
+        counts.released++;
+        return;
       }
-      start = page.LastEvaluatedKey;
-    } while (start);
+      if (!(await markTried(d))) return;
+      const refreshed = await refreshDomain(d);
+      // The web address is a side feature: its check failing must not stop the domain's own.
+      const next = await refreshWebHost(refreshed).catch(e => { console.error(JSON.stringify({ event: "web-host-check-failed", name: (e as Error).name, message: (e as Error).message?.slice(0, 300) })); return refreshed; });
+      counts.checked++;
+      // A pause for abuse has its own notice (see noticePause).
+      if (d.status === "active" && next.status === "suspended" && next.suspendedFor === "dns") {
+        counts.suspended++;
+        await noticeOwner(next, "Your domain stopped working with Mac Tidar Mail", `${d.domain} stopped working`, `Mail for ${d.domain} has stopped working because its DNS records for Mac Tidar Mail (DKIM or MX) are missing or changed. Nobody on it can send, and new mail may not reach you, until they're fixed; it starts working again by itself once they are. Mail that does reach us is still delivered.`);
+      } else if (d.status === "suspended" && next.status === "active") {
+        counts.restored++;
+        await noticeOwner(next, "Your domain is working again", `${d.domain} is working again`, `The DNS records for ${d.domain} are correct again, so its mail is working with Mac Tidar Mail.`);
+      }
+    });
+    console.log(JSON.stringify({ event: "domains-checked", ...counts, ...r }));
+    return { ...counts, ...r };
+  }
+
+  /**
+   * Daily, on its own so that checking domains can never hold it up: deletes what we've said is
+   * gone. Abandoned Business sign-ups, web addresses turned off, and removed people's mail.
+   */
+  async function cleanUp(stopAt = Date.now() + TASK_MS) {
+    const counts = { abandoned: 0, purged: 0, failed: 0, skipped: 0 };
+    const tally = (r: { failed: number; skipped: number }) => { counts.failed += r.failed; counts.skipped += r.skipped; };
     // Business sign-ups that never set up their domain within the pending window: their account
     // (and the address it holds) goes. Ones with a setup in progress, or now on a verified domain, stay.
-    let abandoned = 0;
-    start = undefined;
-    do {
-      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :s", ExpressionAttributeValues: { ":s": ALL_SIGNUPS }, ExclusiveStartKey: start }));
-      for (const x of (page.Items ?? []) as SignupItem[]) {
-        try {
-          if (pendingExpiry(x.createdAt).getTime() > Date.now()) continue;
-          const domain = x.address.split("@")[1]!;
-          const [claims, { Item: person }] = await Promise.all([claimsFor(domain), ddb.send(new GetCommand({ TableName: T, Key: personKey(domain, x.address), ConsistentRead: true }))]);
-          if (claims.some(c => c.ownerAddress === x.address)) continue; // still setting up; the claim's own expiry handles it
-          if (!person && users) { await users.remove(x.address); abandoned++; }
-          await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk } }));
-        } catch (e) { counts.failed++; console.error(JSON.stringify({ event: "signup-cleanup-failed", name: (e as Error).name })); }
-      }
-      start = page.LastEvaluatedKey;
-    } while (start);
-    let purged = 0;
-    start = undefined;
-    do {
-      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :p", ExpressionAttributeValues: { ":p": ALL_PURGES }, ExclusiveStartKey: start }));
-      for (const x of (page.Items ?? []) as PurgeItem[]) {
-        try { await purgeMailbox(x); purged++; }
-        catch (e) { counts.failed++; console.error(JSON.stringify({ event: "purge-failed", name: (e as Error).name })); }
-      }
-      start = page.LastEvaluatedKey;
-    } while (start);
+    const signups = (await listAll<SignupItem>(ALL_SIGNUPS)).filter(x => pendingExpiry(x.createdAt).getTime() <= Date.now());
+    tally(await eachItem(signups, stopAt, "signup-cleanup-failed", async x => {
+      const domain = x.address.split("@")[1]!;
+      const [claims, { Item: person }] = await Promise.all([claimsFor(domain), ddb.send(new GetCommand({ TableName: T, Key: personKey(domain, x.address), ConsistentRead: true }))]);
+      if (claims.some(c => c.ownerAddress === x.address)) return; // still setting up; the claim's own expiry handles it
+      if (!person && users) { await users.remove(x.address); counts.abandoned++; }
+      await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk } }));
+    }));
     // CloudFront tenants for web addresses that were turned off: deleted once disabling has deployed.
-    start = undefined;
-    do {
-      const page: QueryCommandOutput = await ddb.send(new QueryCommand({ TableName: T, IndexName: "gsi2", KeyConditionExpression: "gsi2pk = :p", ExpressionAttributeValues: { ":p": "TENANTPURGES" }, ExclusiveStartKey: start }));
-      for (const x of (page.Items ?? []) as { pk: string; sk: string; tenantId: string }[]) {
-        try { if (webHosts && await webHosts.remove(x.tenantId)) await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk } })); }
-        catch (e) { counts.failed++; console.error(JSON.stringify({ event: "tenant-purge-failed", name: (e as Error).name })); }
-      }
-      start = page.LastEvaluatedKey;
-    } while (start);
-    console.log(JSON.stringify({ event: "domains-checked", ...counts, purged, abandoned }));
-    return { ...counts, purged, abandoned };
+    tally(await eachItem(await listAll<{ pk: string; sk: string; tenantId: string }>("TENANTPURGES"), stopAt, "tenant-purge-failed", async x => {
+      if (webHosts && await webHosts.remove(x.tenantId)) await ddb.send(new DeleteCommand({ TableName: T, Key: { pk: x.pk, sk: x.sk } }));
+    }));
+    // Last, and oldest first: a very big mailbox may take more than one day's run, which carries on where this one stopped.
+    const purges = (await listAll<PurgeItem>(ALL_PURGES)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    tally(await eachItem(purges, stopAt, "purge-failed", async x => { await purgeMailbox(x); counts.purged++; }));
+    console.log(JSON.stringify({ event: "cleaned-up", ...counts }));
+    return counts;
   }
 
   async function listPeople(domain: string): Promise<PersonItem[]> {
@@ -575,13 +635,33 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
     }
   }
 
+  /**
+   * Counts one invite email against the domain's and the owner's daily limits. Counting emails, not
+   * people, means removing someone or resending doesn't make room for more.
+   */
+  async function chargeInvite(domain: string, sub: string) {
+    const day = `INVITES#${new Date().toISOString().slice(0, 10)}`;
+    for (const pk of [domainKey(domain).pk, `OWNER#${sub}`]) {
+      try {
+        await ddb.send(new UpdateCommand({ TableName: T, Key: { pk, sk: day }, UpdateExpression: "ADD invites :one SET expiresAt = :exp",
+          ConditionExpression: "attribute_not_exists(invites) OR invites < :max",
+          ExpressionAttributeValues: { ":one": 1, ":max": MAX_INVITES_PER_DAY, ":exp": Math.floor(Date.now() / 1000) + 3 * 86400 } }));
+      } catch (e) {
+        if (e instanceof ConditionalCheckFailedException) throw new Conflict(`You can send up to ${MAX_INVITES_PER_DAY} invites a day. Try again tomorrow.`);
+        throw e;
+      }
+    }
+  }
+
   /** First sign-in of someone a domain owner added: creates their mailbox and marks them active. */
   async function claimDomainMailbox(address: string, sub: string) {
     const domain = address.split("@")[1]!;
     // Read the domain directly: the directory's cache may still say "not verified" for a minute.
     const [{ Item: dItem }, { Item }] = await Promise.all([ddb.send(new GetCommand({ TableName: T, Key: domainKey(domain) })), ddb.send(new GetCommand({ TableName: T, Key: personKey(domain, address) }))]);
     const d = dItem as DomainItem | undefined, person = Item as PersonItem | undefined;
-    if (!person || d?.status !== "active") throw new Conflict("This address isn’t available right now. Ask whoever manages it.");
+    // Only the account the invite created may open it. People added before `sub` was recorded have neither field.
+    const theirs = !!person && !person.invitePending && (!person.sub || person.sub === sub);
+    if (!person || !theirs || d?.status !== "active") throw new Conflict("This address isn’t available right now. Ask whoever manages it.");
     const now = new Date().toISOString();
     const mailbox: MailboxMeta = { pk: mailboxPk(address), sk: META_SK, gsi1pk: ownerGsi1(sub), gsi1sk: mailboxPk(address), address, ownerSub: sub,
       displayName: displayNameOf(person), status: "active", createdAt: now, createdBy: "domain", dailyRecipientLimit: NEW_MAILBOX_DAILY_LIMIT };
@@ -589,7 +669,8 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       await ddb.send(new TransactWriteCommand({ TransactItems: [
         { Put: { TableName: T, Item: { pk: `OWNER#${sub}`, sk: "CLAIM", address, createdAt: now }, ConditionExpression: "attribute_not_exists(pk)" } },
         { Put: { TableName: T, Item: mailbox, ConditionExpression: "attribute_not_exists(pk)" } },
-        { Update: { TableName: T, Key: personKey(domain, address), UpdateExpression: "SET #s = :a, activatedAt = :t", ConditionExpression: "attribute_exists(pk)", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":a": "active", ":t": now } } },
+        { Update: { TableName: T, Key: personKey(domain, address), UpdateExpression: "SET #s = :a, activatedAt = :t", ConditionExpression: "attribute_exists(pk) AND attribute_not_exists(invitePending) AND (attribute_not_exists(#sub) OR #sub = :sub)",
+          ExpressionAttributeNames: { "#s": "status", "#sub": "sub" }, ExpressionAttributeValues: { ":a": "active", ":t": now, ":sub": sub } } },
       ] }));
     } catch (e) {
       if (e instanceof TransactionCanceledException) throw new Conflict("This account already has a mailbox");
@@ -1098,7 +1179,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         const body = (parseBody(event, 1000) ?? {}) as Record<string, unknown>;
         const address = `${parseLocalPart(body.localPart)}@${d.domain}`;
         const person: PersonItem = {
-          ...personKey(d.domain, address), type: "person", address, domain: d.domain, status: "invited", createdAt: new Date().toISOString(),
+          ...personKey(d.domain, address), type: "person", address, domain: d.domain, status: "invited", createdAt: new Date().toISOString(), invitePending: true,
           givenName: parseName(body.givenName, "first"), familyName: parseName(body.familyName, "last"),
           backupEmail: parseBackupEmail(body.backupEmail, [d.domain, ...config.localDomains]),
         };
@@ -1106,11 +1187,24 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         if (count >= MAX_PEOPLE_PER_DOMAIN) throw new Conflict(`A domain can have up to ${MAX_PEOPLE_PER_DOMAIN} people for now.`);
         const { Item: existing } = await ddb.send(new GetCommand({ TableName: T, Key: { pk: mailboxPk(address), sk: META_SK } }));
         if (existing) throw new Conflict((existing as MailboxMeta).status === "deleted" ? "That address was just removed. Try again tomorrow." : "That address is taken.");
+        await chargeInvite(d.domain, sub);
         // The person record goes first: the sign-up trigger only lets an invite through when it exists.
+        // It's marked pending until the invited account's ID is on it, so no other account can use it.
         try { await ddb.send(new PutCommand({ TableName: T, Item: person, ConditionExpression: "attribute_not_exists(pk)" })); }
         catch (e) { if (e instanceof ConditionalCheckFailedException) throw new Conflict("That address is taken."); throw e; }
+        const invite = () => users.invite(address, { email: person.backupEmail, givenName: person.givenName, familyName: person.familyName });
         try {
-          await users.invite(address, { email: person.backupEmail, givenName: person.givenName, familyName: person.familyName });
+          const invitedSub = await invite().catch(async e => {
+            if ((e as Error).name !== "UsernameExistsException") throw e;
+            // Left over from a sign-up before the domain was verified: nobody the owner added (the
+            // record above would have existed) and no mailbox. The domain's owner decides who has it.
+            await users.remove(address);
+            return invite();
+          });
+          try {
+            await ddb.send(new UpdateCommand({ TableName: T, Key: personKey(d.domain, address), UpdateExpression: "SET #sub = :sub REMOVE invitePending", ConditionExpression: "attribute_exists(pk)",
+              ExpressionAttributeNames: { "#sub": "sub" }, ExpressionAttributeValues: { ":sub": invitedSub } }));
+          } catch (e) { await users.remove(address); throw e; }
         } catch (e) {
           await ddb.send(new DeleteCommand({ TableName: T, Key: personKey(d.domain, address) }));
           if ((e as Error).name === "UsernameExistsException") throw new Conflict("That address is taken.");
@@ -1126,6 +1220,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         const person = await domainPerson(d, p.address);
         if (person.address === d.ownerAddress) throw new Conflict("That’s your own address.");
         if (person.status !== "invited") throw new Conflict("They’ve already signed in.");
+        await chargeInvite(d.domain, sub);
         try { await users.resendInvite(person.address, person.backupEmail); }
         catch (e) { if ((e as Error).name === "UnsupportedUserStateException") throw new Conflict("They’ve already signed in."); throw e; }
         return json(200, { sent: true });
@@ -1167,12 +1262,16 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
         const e = await ownedEntry(sub, p.domain);
         if ("claim" in e) { await releaseClaim(e.claim, "cancelled"); return json(200, { deleted: true }); }
         const d = e.domain;
+        // Disconnecting and connecting again would start the domain afresh, without its pause.
+        const paused = `Sending from ${d.domain} is paused, so it can't be disconnected from here. Contact us to sort it out.`;
+        if (d.suspendedFor === "abuse") throw new Conflict(paused);
         if (ownsAddressOn(d.ownerAddress, d.domain)) throw new Conflict(`Your own address, ${d.ownerAddress}, is on this domain, so it can't be disconnected from here.`);
         if ((await listPeople(d.domain)).length > 0) throw new Conflict("Remove everyone on this domain first.");
         await retireWebHost(d);
         await removeDomainIdentity(d.domain);
         await deleteBrandObject(d.logoKey);
-        await ddb.send(new DeleteCommand({ TableName: T, Key: domainKey(d.domain), ConditionExpression: "ownerSub = :s", ExpressionAttributeValues: { ":s": sub } }));
+        try { await ddb.send(new DeleteCommand({ TableName: T, Key: domainKey(d.domain), ConditionExpression: "ownerSub = :s AND (attribute_not_exists(suspendedFor) OR suspendedFor = :dns)", ExpressionAttributeValues: { ":s": sub, ":dns": "dns" } })); }
+        catch (e) { if (e instanceof ConditionalCheckFailedException) throw new Conflict(paused); throw e; } // paused just now
         console.log(JSON.stringify({ event: "domain-removed" }));
         return json(200, { deleted: true });
       }
@@ -1220,7 +1319,7 @@ export function createHandler({ ddb, s3, ses, config, account, users, webHosts, 
       return json(500, { error: "Something went wrong" });
     }
   };
-  return Object.assign(api, { checkAllDomains, checkAllClaims });
+  return Object.assign(api, { checkAllDomains, checkAllClaims, cleanUp });
 }
 
 function env(name: string): string {
@@ -1245,8 +1344,11 @@ function poolUsers(cognito: CognitoIdentityProviderClient, poolId: string): User
   return {
     async invite(address, p) {
       // email_verified: only someone who receives the invite (at that email) can finish signing in.
-      await cognito.send(new AdminCreateUserCommand({ UserPoolId: poolId, Username: address, DesiredDeliveryMediums: ["EMAIL"],
+      const r = await cognito.send(new AdminCreateUserCommand({ UserPoolId: poolId, Username: address, DesiredDeliveryMediums: ["EMAIL"],
         UserAttributes: [{ Name: "email", Value: p.email }, { Name: "email_verified", Value: "true" }, { Name: "given_name", Value: p.givenName }, { Name: "family_name", Value: p.familyName }] }));
+      const sub = r.User?.Attributes?.find(a => a.Name === "sub")?.Value;
+      if (!sub) throw new Error("Cognito returned no account ID");
+      return sub;
     },
     async resendInvite(address) {
       await cognito.send(new AdminCreateUserCommand({ UserPoolId: poolId, Username: address, MessageAction: "RESEND", DesiredDeliveryMediums: ["EMAIL"] }));
@@ -1258,7 +1360,7 @@ function poolUsers(cognito: CognitoIdentityProviderClient, poolId: string): User
 }
 
 let cached: ReturnType<typeof createHandler> | undefined;
-export const handler = (event: Event | ScheduledTask) => {
+export const handler = (event: Event | ScheduledTask, context?: { getRemainingTimeInMillis(): number }) => {
   cached ??= ((cognito: CognitoIdentityProviderClient) => createHandler({
     account: username => poolAccount(cognito, env("MAIL_USER_POOL_ID"), username),
     users: poolUsers(cognito, env("MAIL_USER_POOL_ID")),
@@ -1277,8 +1379,11 @@ export const handler = (event: Event | ScheduledTask) => {
   }))(new CognitoIdentityProviderClient({}));
   // The daily schedule invokes this function directly; API Gateway events always carry routeKey.
   if (!("routeKey" in event)) {
-    if (event.task === "check-domains") return cached.checkAllDomains();
-    if (event.task === "check-claims") return cached.checkAllClaims();
+    // Start nothing in the last 10 seconds: a check already under way gets time to finish.
+    const stopAt = context && Date.now() + context.getRemainingTimeInMillis() - 10_000;
+    if (event.task === "check-domains") return cached.checkAllDomains(stopAt);
+    if (event.task === "check-claims") return cached.checkAllClaims(stopAt);
+    if (event.task === "clean-up") return cached.cleanUp(stopAt);
     throw new Error("Unknown task");
   }
   return cached(event);

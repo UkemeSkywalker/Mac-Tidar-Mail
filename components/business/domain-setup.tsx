@@ -117,7 +117,7 @@ export function DomainSetup({ d, onChange, onRemoved }: { d: DomainView; onChang
         {d.status === "active" && <LiveChecklist d={d} team={team}
           addTeam={() => { setAdding(true); teamSection.current?.scrollIntoView({ behavior: "smooth", block: "start" }); }}
           addLogo={() => fileInput.current?.click()} showRecords={() => setShowRecords(true)} />}
-        {d.status === "suspended" && <p>{d.suspendedFor === "abuse" ? "Sending is paused for this domain. Contact us to sort it out." : `Some records Mac Tidar Mail needs are missing or changed, so mail for ${d.domain} isn’t working. It starts again by itself once they’re back.`}</p>}
+        {d.status === "suspended" && <p>{d.suspendedFor === "abuse" ? "Sending is paused for this domain because too many messages bounced or were marked as spam. Mail sent to you still arrives. Contact us to sort it out." : `Some records Mac Tidar Mail needs are missing or changed, so mail for ${d.domain} isn’t working. It starts again by itself once they’re back.`}</p>}
       </div>
 
       <div className="flex flex-wrap gap-2">

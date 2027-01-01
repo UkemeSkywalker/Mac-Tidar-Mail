@@ -19,7 +19,7 @@ const PERSON: PersonItem = { pk: "DOMAIN#zetca.pro", sk: "PERSON#ana@zetca.pro",
 let invites: string[], removed: string[], resent: string[];
 beforeEach(() => { ddb.reset(); invites = []; removed = []; resent = []; });
 const users: UserAdmin = {
-  invite: async a => { invites.push(a); },
+  invite: async a => { invites.push(a); return `sub-${a.split("@")[0]}`; },
   resendInvite: async a => { resent.push(a); },
   remove: async a => { removed.push(a); },
 };
@@ -141,7 +141,7 @@ describe("invite trigger", () => {
     table({ "DOMAIN#zetca.pro|META": DOMAIN });
     const e = { triggerSource: "CustomMessage_AdminCreateUser", userName: "ana@zetca.pro", request: { codeParameter: "{####}", usernameParameter: "{username}", userAttributes: {} }, response: {} } as unknown as CustomMessageTriggerEvent;
     const r = await auth()(e) as CustomMessageTriggerEvent;
-    expect(r.response.emailSubject).toBe("You’ve been added to Zetca & Co’s email");
+    expect(r.response.emailSubject).toBe("Your zetca.pro email address on Mac Tidar Mail");
     expect(r.response.emailMessage).toContain("Zetca &amp; Co");
     expect(r.response.emailMessage).toContain("has given you an email address");
     expect(r.response.emailMessage!.length).toBeLessThan(20000); // Cognito's limit

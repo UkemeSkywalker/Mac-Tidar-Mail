@@ -12,6 +12,12 @@ export class DnsUnavailable extends Error {
   constructor(readonly domain: string) { super(`Couldn't reach the DNS servers for ${domain}`); this.name = "DnsUnavailable"; }
 }
 
+/**
+ * Longest a whole check of one domain may wait for DNS. The domain's owner runs the nameservers, so
+ * without this, servers that never answer could hold up a check (and everyone after it) for a minute.
+ */
+export const DNS_BUDGET_MS = 6000;
+
 /** Answers that mean "there's no such record". Anything else is a failed lookup, not an answer. */
 export const NOT_FOUND = new Set(["ENOTFOUND", "ENODATA", "ENONAME", "NXDOMAIN"]);
 
@@ -35,12 +41,16 @@ async function nameserverIps(domain: string, base: typeof dns): Promise<string[]
  * A resolver for checking `domain`'s records: its authoritative nameservers when they can be found,
  * otherwise the system resolver. Failed lookups throw DnsUnavailable rather than looking like
  * "record missing", so a slow nameserver can never untick a record or suspend a working domain.
+ * Finding the nameservers and every lookup after it share one `budgetMs`.
  */
-export async function authoritativeResolver(domain: string, base: typeof dns = dns): Promise<Resolver> {
-  const ips = await nameserverIps(domain, base);
+export async function authoritativeResolver(domain: string, base: typeof dns = dns, budgetMs = DNS_BUDGET_MS): Promise<Resolver> {
+  let cancel = () => {};
+  const outOfTime = new Promise<never>((_, reject) => { setTimeout(() => { reject(new DnsUnavailable(domain)); cancel(); }, budgetMs).unref(); });
+  outOfTime.catch(() => {}); // usually nobody is waiting any more
+  const ips = await Promise.race([nameserverIps(domain, base), outOfTime]);
   let target: Pick<typeof dns, "resolveMx" | "resolveTxt" | "resolveCname"> = base;
-  if (ips.length) { const r = new base.Resolver({ timeout: 3000, tries: 2 }); r.setServers(ips); target = r; }
-  const wrap = <T>(p: Promise<T>): Promise<T> => p.catch(e => {
+  if (ips.length) { const r = new base.Resolver({ timeout: 1000, tries: 2 }); r.setServers(ips); target = r; cancel = () => r.cancel(); }
+  const wrap = <T>(p: Promise<T>): Promise<T> => Promise.race([p, outOfTime]).catch(e => {
     if (NOT_FOUND.has((e as { code?: string }).code ?? "")) throw e;
     throw new DnsUnavailable(domain);
   });

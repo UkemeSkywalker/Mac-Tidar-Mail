@@ -1,4 +1,6 @@
 // Domain checks ask the domain's own nameservers, and never mistake a failed lookup for a missing record.
+import { createSocket } from "node:dgram";
+import { promises as realDns } from "node:dns";
 import { describe, expect, it } from "vitest";
 import { authoritativeResolver, DnsUnavailable } from "../../src/shared/dns";
 
@@ -42,5 +44,20 @@ describe("authoritative DNS checks", () => {
     const base = fakeBase({ answer: (s) => { asked = s; return [["v=spf1"]]; } });
     await (await authoritativeResolver("zetca.pro", base)).resolveTxt("zetca.pro");
     expect(asked).toBeNull();
+  });
+  it("gives up on nameservers that never answer, for the whole check at once", async () => {
+    // Real sockets that swallow every query, as a hostile domain's nameservers could.
+    const sockets = await Promise.all(Array.from({ length: 6 }, async () => { const s = createSocket("udp4"); await new Promise<void>(r => s.bind(0, "127.0.0.1", r)); return s; }));
+    const servers = sockets.map(s => `127.0.0.1:${s.address().port}`);
+    const base = { Resolver: realDns.Resolver, resolveNs: async () => ["ns1"], resolve4: async () => servers } as never;
+    const started = Date.now(), r = await authoritativeResolver("slow.com", base, 300);
+    const all = await Promise.allSettled([r.resolveMx("slow.com"), r.resolveTxt("slow.com"), r.resolveCname!("mail.slow.com")]);
+    for (const x of all) expect(x).toMatchObject({ status: "rejected", reason: { name: "DnsUnavailable" } });
+    expect(Date.now() - started).toBeLessThan(1500);
+    sockets.forEach(s => s.close());
+  });
+  it("gives up when finding the nameservers is what hangs", async () => {
+    const base = { Resolver: realDns.Resolver, resolveNs: () => new Promise(() => {}), resolve4: async () => [] } as never;
+    await expect(authoritativeResolver("slow.com", base, 50)).rejects.toBeInstanceOf(DnsUnavailable);
   });
 });
