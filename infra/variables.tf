@@ -38,3 +38,9 @@ variable "monthly_budget_usd" {
   type        = number
   default     = 10
 }
+
+variable "min_app_version" {
+  description = "Oldest phone app version that may be used. Raise it to retire a version with a security problem."
+  type        = string
+  default     = "1.0"
+}

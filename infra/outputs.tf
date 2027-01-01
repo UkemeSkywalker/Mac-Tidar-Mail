@@ -24,6 +24,7 @@ output "mail_app_config" {
   }
 }
 
+output "mobile_app_client_id" { value = module.users.mobile_client_id } # Service.CLIENT in mobile/core
 output "mail_bucket" { value = module.storage.bucket_name }
 output "mail_table" { value = module.table.table_name }
 output "ses_configuration_set" { value = module.ses.configuration_set_name }

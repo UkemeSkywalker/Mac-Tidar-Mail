@@ -127,6 +127,32 @@ resource "aws_cognito_user_pool_client" "mail_web" {
   write_attributes = local.profile_attributes
 }
 
+# The phone apps have their own client, so they can be cut off or tuned without touching the web app.
+resource "aws_cognito_user_pool_client" "mail_mobile" {
+  name         = "mactidar-mail-mobile"
+  user_pool_id = aws_cognito_user_pool.mail.id
+
+  generate_secret               = false
+  explicit_auth_flows           = ["ALLOW_USER_SRP_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"]
+  prevent_user_existence_errors = "ENABLED"
+  enable_token_revocation       = true
+  supported_identity_providers  = ["COGNITO"]
+
+  access_token_validity  = 60
+  id_token_validity      = 60
+  refresh_token_validity = 90 # the app has its own lock; a phone unused for 90 days signs in again
+  auth_session_validity  = 5
+
+  token_validity_units {
+    access_token  = "minutes"
+    id_token      = "minutes"
+    refresh_token = "days"
+  }
+
+  read_attributes  = concat(local.profile_attributes, ["email_verified"])
+  write_attributes = local.profile_attributes
+}
+
 # ── Pre-sign-up check + daily clean-up of unfinished sign-ups ──────────────────────────────
 data "archive_file" "auth" {
   type        = "zip"
@@ -269,3 +295,4 @@ resource "aws_cloudwatch_metric_alarm" "errors" {
 output "user_pool_id" { value = aws_cognito_user_pool.mail.id }
 output "user_pool_arn" { value = aws_cognito_user_pool.mail.arn }
 output "client_id" { value = aws_cognito_user_pool_client.mail_web.id }
+output "mobile_client_id" { value = aws_cognito_user_pool_client.mail_mobile.id }

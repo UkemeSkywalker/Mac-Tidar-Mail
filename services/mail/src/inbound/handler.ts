@@ -9,7 +9,7 @@ import type { SESEvent, SESEventRecord } from "aws-lambda";
 import { simpleParser, type AddressObject } from "mailparser";
 import { encryptInboundMessage } from "../crypto/inbound";
 import { normalizeAddress } from "../crypto/keys";
-import { folderGsi1, mailboxPk, META_SK, messageSk, threadGsi2, type MailboxMeta, type MessageItem } from "../shared/table";
+import { changeKeys, folderGsi1, mailboxPk, META_SK, messageSk, threadGsi2, type MailboxMeta, type MessageItem } from "../shared/table";
 import { notifyMailboxes } from "../shared/notify";
 import { domainDirectory } from "../shared/domains";
 import { categorize, decide, type Verdicts } from "./policy";
@@ -106,6 +106,7 @@ export function createHandler({ s3, kms, ddb, config, log = e => console.log(JSO
           pk: mailboxPk(mailbox), sk: messageSk(receivedAt, sesId),
           gsi1pk: folderGsi1(mailbox, disposition.folder), gsi1sk: `${receivedAt}#${sesId}`,
           gsi2pk: threadGsi2(tid), gsi2sk: `${receivedAt}#${sesId}`,
+          ...changeKeys(mailbox, sesId),
           type: "message", id: sesId, mailbox: normalizeAddress(mailbox), folder: disposition.folder, kind: "message", category,
           receivedAt, threadId: tid, rfcMessageId: parsed.messageId, references: refList(parsed.references, parsed.inReplyTo), fromAddress, toAddresses: to, ccAddresses: cc,
           size: plain.byteLength, read: false, starred: false, labels: [], encVersion: 1, keyFingerprint: key.fingerprint,

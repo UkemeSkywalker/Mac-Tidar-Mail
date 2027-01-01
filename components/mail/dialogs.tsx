@@ -1,5 +1,6 @@
 "use client";
 
+import type React from "react";
 import { ReactNode, useState } from "react";
 import { saveSkin, useSkin } from "../skin-store";
 import { MAIL_SKINS } from "./skins";
@@ -56,6 +57,34 @@ function Shortcuts() {
 
 const TABS = ["General", "Appearance", "Accounts", "Domains", "Signatures", "Keyboard shortcuts", "Storage", "About"];
 
+/** Two steps on purpose: open it, then type the password and tick the box. */
+function DeleteAccount() {
+  const { live } = useMail();
+  const [open, setOpen] = useState(false), [password, setPassword] = useState(""), [sure, setSure] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const input = "w-full px-3 py-2 rounded-m-lg bg-m-low text-m-text t-body-md border border-m-line focus:outline-none focus:ring-2 focus:ring-m-brand/30";
+  if (!open) return <div className="mt-4 pt-1 border-t border-m-line"><Row title="Delete account" text="Deletes this address and all its mail, for good."><Btn tone="danger" onClick={() => setOpen(true)}>Delete account</Btn></Row></div>;
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!password || !sure || busy) return;
+    setBusy(true); setError("");
+    try { await live.deleteAccount(password); }
+    catch (err) { const x = err as Error & { status?: number }; setError(x.name === "WrongPasswordError" ? "That password isn’t right." : x.status === 404 ? "Deleting an account isn’t available yet." : x.message || "Something went wrong. Please try again."); setBusy(false); }
+  };
+  return (
+    <form onSubmit={submit} className="mt-4 p-4 space-y-3 rounded-m-xl border border-m-line">
+      <b className="block t-headline-sm text-m-text">Delete {live.address}?</b>
+      <p className="t-body-sm text-m-muted">All its mail is deleted, on every device, and no one can use the address again, including you. This can’t be undone.</p>
+      <label className="block"><span className="t-label-md text-m-text">Password</span><input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} className={`mt-1 ${input}`} /></label>
+      <label className="flex items-start gap-2 t-body-md text-m-text"><input type="checkbox" className="mt-1" checked={sure} onChange={e => setSure(e.target.checked)} />I understand my mail can’t be recovered.</label>
+      {error && <p role="alert" className="t-body-sm text-m-error">{error}</p>}
+      <div className="flex justify-end gap-2">
+        <Btn onClick={() => setOpen(false)}>Keep my account</Btn>
+        <button type="submit" disabled={!password || !sure || busy} className="px-3 py-1.5 rounded-m-lg t-headline-sm bg-m-error-soft text-m-on-error-soft hover:brightness-95 disabled:opacity-50">{busy ? "Deleting…" : "Delete my account"}</button>
+      </div>
+    </form>
+  );
+}
+
 function SettingsDialog({ initial }: { initial?: string }) {
   const { setDialog, box, updateSettings, emptyTrash, live } = useMail();
   const [tab, setTab] = useState(initial && TABS.includes(initial) ? initial : "General");
@@ -101,6 +130,7 @@ function SettingsDialog({ initial }: { initial?: string }) {
             {live.switchMailbox && <Row title="Other mailboxes" text="Open another mailbox on this account. You’ll enter your password to unlock it."><Btn onClick={() => { close(); live.switchMailbox?.(); }}>Switch mailbox</Btn></Row>}
             <Row title="Recover older mail" text={live.lockedKeys ? `${live.lockedKeys} older key${live.lockedKeys > 1 ? "s are" : " is"} locked after a password reset.` : "All of your keys are unlocked."}>{live.lockedKeys > 0 && <Btn tone="brand" onClick={() => { close(); live.openRecovery(); }}>Recover</Btn>}</Row>
             <p className="t-body-sm text-m-muted pt-3">Your mail is encrypted with a key only you hold. Mac Tidar cannot read it or reset it for you — keep your recovery file safe.</p>
+            <DeleteAccount />
           </>}
           {tab === "Domains" && <DomainsSettings />}
           {tab === "Signatures" && <label className="block">

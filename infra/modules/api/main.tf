@@ -4,7 +4,7 @@
 variable "region" { type = string }
 variable "user_pool_id" { type = string }
 variable "user_pool_arn" { type = string }
-variable "client_id" { type = string }
+variable "client_ids" { type = list(string) }
 variable "app_origins" { type = list(string) }
 variable "bucket_name" { type = string }
 variable "bucket_arn" { type = string }
@@ -22,6 +22,7 @@ variable "ses_identity_arn" { type = string }
 variable "ses_configuration_set" { type = string }
 variable "ses_events_topic_arn" { type = string }
 variable "signup_domain" { type = string }
+variable "min_app_version" { type = string }
 variable "brand_bucket_name" { type = string }
 variable "brand_bucket_arn" { type = string }
 variable "brand_url" { type = string }
@@ -39,6 +40,7 @@ locals {
     "GET /v1/mailboxes/{address}/messages",
     "PATCH /v1/mailboxes/{address}/messages",
     "POST /v1/mailboxes/{address}/messages/delete",
+    "GET /v1/mailboxes/{address}/messages/changes",
     "GET /v1/mailboxes/{address}/content",
     "GET /v1/mailboxes/{address}/settings",
     "PUT /v1/mailboxes/{address}/settings",
@@ -48,6 +50,8 @@ locals {
     "PUT /v1/mailboxes/{address}/drafts/{id}",
     "DELETE /v1/mailboxes/{address}/drafts/{id}",
     "POST /v1/sessions",
+    "GET /v1/sessions",
+    "DELETE /v1/account",
     "GET /v1/sessions/{id}/key",
     "DELETE /v1/sessions/{id}",
     "DELETE /v1/sessions",
@@ -221,6 +225,7 @@ resource "aws_lambda_function" "api" {
       WEB_CONNECTION_GROUP_ID             = var.web_connection_group
       WEB_ROUTING_ENDPOINT                = var.web_routing_endpoint
       MAIL_USER_POOL_ID                   = var.user_pool_id
+      MIN_APP_VERSION                     = var.min_app_version
       WS_ENDPOINT                         = var.ws_endpoint
       NODE_OPTIONS                        = "--enable-source-maps"
       AWS_NODEJS_CONNECTION_REUSE_ENABLED = "1"
@@ -252,7 +257,7 @@ resource "aws_apigatewayv2_authorizer" "cognito" {
 
   jwt_configuration {
     issuer   = "https://cognito-idp.${var.region}.amazonaws.com/${var.user_pool_id}"
-    audience = [var.client_id]
+    audience = var.client_ids
   }
 }
 
@@ -276,6 +281,14 @@ resource "aws_apigatewayv2_route" "routes" {
 resource "aws_apigatewayv2_route" "public_brand" {
   api_id             = aws_apigatewayv2_api.mail.id
   route_key          = "GET /v1/brand"
+  target             = "integrations/${aws_apigatewayv2_integration.api.id}"
+  authorization_type = "NONE"
+}
+
+# Public: the oldest phone app version still allowed, checked before anyone signs in.
+resource "aws_apigatewayv2_route" "public_app" {
+  api_id             = aws_apigatewayv2_api.mail.id
+  route_key          = "GET /v1/app"
   target             = "integrations/${aws_apigatewayv2_integration.api.id}"
   authorization_type = "NONE"
 }

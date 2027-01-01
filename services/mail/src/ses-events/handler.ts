@@ -62,9 +62,9 @@ export function createHandler(ddb: DynamoDBDocumentClient, table: string) {
       try {
         await ddb.send(new UpdateCommand({
           TableName: table, Key: { pk: Item.mailboxPk, sk: Item.msgSk },
-          UpdateExpression: "SET deliveryStatus = :s",
+          UpdateExpression: "SET deliveryStatus = :s, gsi3pk = :cp, gsi3sk = :cs",
           ConditionExpression: `attribute_exists(pk) AND (attribute_not_exists(deliveryStatus) OR deliveryStatus IN (${allowed.map((_, i) => `:a${i}`).join(", ") || ":s"}))`,
-          ExpressionAttributeValues: { ":s": status, ...Object.fromEntries(allowed.map((s, i) => [`:a${i}`, s])) },
+          ExpressionAttributeValues: { ":s": status, ":cp": `${Item.mailboxPk}#CHANGES`, ":cs": `${new Date().toISOString()}#${String(Item.msgSk).split("#").pop()}`, ...Object.fromEntries(allowed.map((s, i) => [`:a${i}`, s])) },
         }));
       } catch (err) {
         if ((err as Error).name !== "ConditionalCheckFailedException") throw err;

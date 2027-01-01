@@ -77,6 +77,8 @@ export const mailApi = {
   createSession: (persistent: boolean) => call<{ id: string; clientKey: string }>("POST", "/v1/sessions", { persistent }),
   sessionKey: (id: string) => call<{ clientKey: string }>("GET", `/v1/sessions/${encodeURIComponent(id)}/key`).then(r => r.clientKey),
   endSession: (id: string) => call<{ deleted: boolean }>("DELETE", `/v1/sessions/${encodeURIComponent(id)}`),
+  /** Closes the account for good. The server only accepts it within minutes of signing in. */
+  deleteAccount: (address: string) => call<{ deleted: boolean }>("DELETE", "/v1/account", { address }),
   endAllSessions: () => call<{ deleted: number }>("DELETE", "/v1/sessions"),
   /** `businessDomain` is set for Business accounts: the one domain their address is on. */
   domains: () => call<{ domains: DomainView[]; limit: number; businessDomain: string | null }>("GET", "/v1/domains"),
