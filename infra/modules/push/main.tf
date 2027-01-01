@@ -3,7 +3,7 @@
 
 variable "region" { type = string }
 variable "user_pool_id" { type = string }
-variable "client_id" { type = string }
+variable "client_ids" { type = list(string) }
 variable "table_name" { type = string }
 variable "table_arn" { type = string }
 variable "data_key_arn" { type = string }
@@ -78,7 +78,7 @@ resource "aws_lambda_function" "push" {
     variables = {
       MAIL_TABLE           = var.table_name
       COGNITO_USER_POOL_ID = var.user_pool_id
-      COGNITO_CLIENT_ID    = var.client_id
+      COGNITO_CLIENT_ID    = join(",", var.client_ids)
       NODE_OPTIONS         = "--enable-source-maps"
     }
   }

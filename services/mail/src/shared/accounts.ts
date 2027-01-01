@@ -25,6 +25,11 @@ const LOCAL_PART = /^[a-z0-9](?:[a-z0-9]|[._-](?=[a-z0-9])){2,29}$/;
 
 export const reservationKey = (address: string) => ({ pk: `RESERVED#${address}`, sk: "RESERVATION" });
 export interface Reservation { pk: string; sk: string; address: string; backupEmail: string; createdAt: string; expiresAt: number }
+/**
+ * Keeps a deleted account's address from ever being given to someone else, who would then receive
+ * its mail. It never expires and matches no backup email.
+ */
+export const retiredAddress = (address: string, at = new Date()) => ({ ...reservationKey(address), address, backupEmail: "", createdAt: at.toISOString(), retired: true });
 
 /** Checks a username is an address we hand out. Usernames are stored lowercase. */
 export function parseAddress(username: string, domain: string): { address: string; reserved: boolean } {

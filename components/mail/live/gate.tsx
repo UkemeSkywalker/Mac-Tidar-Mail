@@ -27,6 +27,8 @@ export interface LiveSession {
   signOut: () => Promise<void>;
   /** Ends every sign-in for this account, on every device. */
   signOutEverywhere: () => Promise<void>;
+  /** Deletes the account and all its mail. Throws WrongPasswordError before anything changes. */
+  deleteAccount: (password: string) => Promise<void>;
   openRecovery: () => void;
   /** Present when this account has more than one mailbox. */
   switchMailbox?: () => void;
@@ -398,6 +400,18 @@ export function LiveGate({ children }: { children: ReactNode }) {
     setStage({ s: "signin" });
   }, [session]);
 
+  const deleteAccount = useCallback(async (typed: string) => {
+    const addr = mailbox.current?.address, ks = keyState.current;
+    if (!addr || !ks) return;
+    // Check it here first, so a typing mistake doesn't sign anyone out.
+    (await unlockMailbox(ks.state, typed)).session.lock();
+    await signOut().catch(() => {});
+    if (!(await signIn({ username: addr, password: typed })).isSignedIn) throw new Error("Sign in again, then try once more.");
+    await mailApi.deleteAccount(addr);
+    await doSignOut();
+    setStage({ s: "signin", info: "Your account and all its mail have been deleted." });
+  }, [doSignOut]);
+
   // Each mailbox key is unlocked with the password, which is never kept; switching signs in again.
   const switchMailbox = useCallback(() => {
     session?.lock(); setSession(null); password.current = "";
@@ -422,7 +436,7 @@ export function LiveGate({ children }: { children: ReactNode }) {
   if (stage.s === "ready" && session && opened) {
     const live: LiveSession = {
       address: opened.address, displayName: opened.displayName, brand: opened.brand, session,
-      lockedKeys: opened.lockedKeys, lock, signOut: () => doSignOut(), signOutEverywhere: () => doSignOut(true), openRecovery: () => setRecoveryOpen(true),
+      lockedKeys: opened.lockedKeys, lock, signOut: () => doSignOut(), signOutEverywhere: () => doSignOut(true), deleteAccount, openRecovery: () => setRecoveryOpen(true),
       ...(multiple ? { switchMailbox } : {}),
     };
     return <>

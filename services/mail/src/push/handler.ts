@@ -7,27 +7,29 @@ import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand } from "@
 import type { APIGatewayProxyResultV2, APIGatewayProxyWebsocketEventV2 } from "aws-lambda";
 import { CognitoJwtVerifier } from "aws-jwt-verify";
 import { normalizeAddress } from "../crypto/keys";
+import { loginEnded, loginOf } from "../shared/logins";
 import { connectionIdPk, connectionSk } from "../shared/notify";
 import { mailboxPk, META_SK, type MailboxMeta } from "../shared/table";
 
 type ConnectEvent = APIGatewayProxyWebsocketEventV2 & { queryStringParameters?: Record<string, string | undefined> };
-export interface PushDeps { ddb: DynamoDBDocumentClient; table: string; verifySub: (token: string) => Promise<string> }
+export interface PushDeps { ddb: DynamoDBDocumentClient; table: string; verify: (token: string) => Promise<{ sub: string; login?: string }> }
 
 const ok = (): APIGatewayProxyResultV2 => ({ statusCode: 200 });
 const deny = (): APIGatewayProxyResultV2 => ({ statusCode: 401 });
 const ttl = () => Math.floor(Date.now() / 1000) + 3 * 3600;
 
-export function createHandler({ ddb, table, verifySub }: PushDeps) {
+export function createHandler({ ddb, table, verify }: PushDeps) {
   return async (event: ConnectEvent): Promise<APIGatewayProxyResultV2> => {
     const id = event.requestContext.connectionId;
     switch (event.requestContext.routeKey) {
       case "$connect": {
         const q = event.queryStringParameters ?? {};
-        let sub: string, address: string;
+        let sub: string, login: string | undefined, address: string;
         try {
-          sub = await verifySub(q.token ?? "");
+          ({ sub, login } = await verify(q.token ?? ""));
           address = normalizeAddress(q.mailbox ?? "");
         } catch { return deny(); }
+        if (login && await loginEnded(ddb, table, login)) return deny();
         const res = await ddb.send(new GetCommand({ TableName: table, Key: { pk: mailboxPk(address), sk: META_SK } }));
         const meta = res?.Item as MailboxMeta | undefined;
         if (!meta || meta.ownerSub !== sub || meta.status !== "active") return deny();
@@ -50,11 +52,11 @@ export function createHandler({ ddb, table, verifySub }: PushDeps) {
 let cached: ReturnType<typeof createHandler> | undefined;
 export const handler = (event: ConnectEvent) => {
   if (!cached) {
-    const verifier = CognitoJwtVerifier.create({ userPoolId: process.env.COGNITO_USER_POOL_ID!, clientId: process.env.COGNITO_CLIENT_ID!, tokenUse: "access" });
+    const verifier = CognitoJwtVerifier.create({ userPoolId: process.env.COGNITO_USER_POOL_ID!, clientId: process.env.COGNITO_CLIENT_ID!.split(","), tokenUse: "access" });
     cached = createHandler({
       ddb: DynamoDBDocumentClient.from(new DynamoDBClient({})),
       table: process.env.MAIL_TABLE!,
-      verifySub: async token => (await verifier.verify(token)).sub,
+      verify: async token => { const claims = await verifier.verify(token); return { sub: claims.sub, login: loginOf(claims) }; },
     });
   }
   return cached(event);
